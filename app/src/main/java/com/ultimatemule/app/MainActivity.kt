@@ -18,7 +18,6 @@ import android.widget.TextView
 import android.widget.Toast
 import android.widget.Button
 import com.ultimatemule.app.ed2k.Ed2kKadManager
-import com.ultimatemule.app.ed2k.Ed2kTransferState
 import com.ultimatemule.app.irc.IrcXdccEngine
 import com.ultimatemule.app.player.VlcPlayerManager
 import com.ultimatemule.app.search.GlobalSearchEngine
@@ -207,8 +206,8 @@ class MainActivity : Activity() {
 
     private fun observeEd2kEngineState() {
         mainScope.launch {
-            Ed2kKadManager.transferState.collect { state ->
-                com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateEd2kState(this@MainActivity, state)
+            Ed2kKadManager.transfers.collect { list ->
+                com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateEd2kTransfers(this@MainActivity, list)
             }
         }
     }
