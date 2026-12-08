@@ -10,7 +10,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.ultimatemule.app.MainActivity
 import com.ultimatemule.app.ed2k.Ed2kKadManager
-import com.ultimatemule.app.ed2k.Ed2kTransferState
+import com.ultimatemule.app.ed2k.Ed2kTransfer
 import com.ultimatemule.app.search.GlobalSearchEngine
 import com.ultimatemule.app.streaming.TorrentStreamState
 import java.io.File
@@ -21,6 +21,9 @@ object FilesVlcScreenBuilder {
     lateinit var activeEd2kTitleInFiles: TextView
     lateinit var activeEd2kProgressInFiles: ProgressBar
     lateinit var activeEd2kPreviewHolder: LinearLayout
+
+    /** Firma dell'ultimo elenco disegnato: evita di ricostruire le righe a ogni tick. */
+    private var lastEd2kSignature = ""
 
     var activeDownloadBoxInFiles: LinearLayout? = null
     lateinit var activeDownloadTitleInFiles: TextView
@@ -64,12 +67,13 @@ object FilesVlcScreenBuilder {
             val ed2kCtrlRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "PAUSA / MANTIENI .PART", "#374151", 1f) {
-                Ed2kKadManager.stopCurrentDownload(deletePart = false)
+            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "PAUSA TUTTI (.PART OK)", "#374151", 1f) {
+                Ed2kKadManager.pauseAllDownloads()
                 refreshFiles(activity)
             })
-            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "ANNULLA ED ELIMINA", "#991B1B", 1f) {
-                Ed2kKadManager.stopCurrentDownload(deletePart = true)
+            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA TUTTI", "#991B1B", 1f) {
+                Ed2kKadManager.removeAllTransfers(deletePart = true)
+                lastEd2kSignature = ""
                 activeEd2kPreviewHolder.removeAllViews()
                 refreshFiles(activity)
             })
@@ -171,39 +175,78 @@ object FilesVlcScreenBuilder {
         }
     }
 
-    fun updateEd2kState(activity: MainActivity, state: Ed2kTransferState) {
-        when (state) {
-            is Ed2kTransferState.Idle -> {
-                activeEd2kTitleInFiles.text = "Nessun trasferimento eMule attivo."
-                activeEd2kProgressInFiles.progress = 0
-            }
-            is Ed2kTransferState.Downloading -> {
-                val info = "${state.fileName}\n${state.statusText} | ${state.speedKbps} KB/s | Fonti: ${state.activeSources}"
-                activeEd2kTitleInFiles.text = info
-                activeEd2kProgressInFiles.progress = state.progressPercent
+    /**
+     * Disegna TUTTI i trasferimenti eMule: ognuno ha il suo stato e il suo file,
+     * quindi avviare un secondo download non fa sparire il primo dall'elenco.
+     */
+    fun updateEd2kTransfers(activity: MainActivity, list: List<Ed2kTransfer>) {
+        if (list.isEmpty()) {
+            activeEd2kTitleInFiles.text = "Nessun trasferimento eMule attivo."
+            activeEd2kProgressInFiles.progress = 0
+            if (lastEd2kSignature.isNotEmpty()) {
+                lastEd2kSignature = ""
                 activeEd2kPreviewHolder.removeAllViews()
-                if (state.partFile.exists() && state.partFile.length() > 0L) {
-                    activeEd2kPreviewHolder.addView(
-                        UiComponents.compactButton(activity, "ANTEPRIMA LIBVLC (.PART)", "#0284C7") {
-                            UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, state.partFile)
-                        }
-                    )
+            }
+            return
+        }
+
+        val active = list.firstOrNull { !it.completed && it.error == null }
+        activeEd2kTitleInFiles.text = if (active != null) {
+            "${active.fileName}\n${active.statusText} | ${active.speedKbps} KB/s | Fonti: ${active.activeSources}"
+        } else {
+            "${list.size} file in elenco: nessun download in corso"
+        }
+        activeEd2kProgressInFiles.progress = active?.progressPercent ?: 100
+
+        // Ridisegnare le righe a ogni aggiornamento farebbe lampeggiare l'elenco.
+        val signature = list.joinToString("|") {
+            "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}"
+        }
+        if (signature == lastEd2kSignature) return
+        lastEd2kSignature = signature
+
+        activeEd2kPreviewHolder.removeAllViews()
+        list.forEach { transfer ->
+            val finalFile = transfer.finalFile
+            val partFile = transfer.partFile
+
+            val label = buildString {
+                append(if (transfer.completed) "OK " else "${transfer.progressPercent}% ")
+                append(transfer.fileName)
+                append("\n")
+                append(transfer.statusText)
+                if (!transfer.completed && transfer.error == null) {
+                    append(" | ${transfer.speedKbps} KB/s | fonti ${transfer.activeSources}")
                 }
             }
-            is Ed2kTransferState.Completed -> {
-                activeEd2kProgressInFiles.progress = 100
-                activeEd2kTitleInFiles.text = "Completato in Incoming: ${state.fileName}"
-                activeEd2kPreviewHolder.removeAllViews()
-                activeEd2kPreviewHolder.addView(
-                    UiComponents.compactButton(activity, "APRI CON LIBVLC", "#16A34A") {
-                        UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, state.finalFile)
-                    }
-                )
+
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 8, 0, 8)
+            }
+            row.addView(UiComponents.infoLabel(activity, label))
+
+            val buttons = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            if (transfer.completed && finalFile != null) {
+                buttons.addView(UiComponents.compactRowButton(activity, "APRI", "#16A34A", 1f) {
+                    UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, finalFile)
+                })
+            } else if (partFile.exists() && partFile.length() > 0L) {
+                buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA", "#0284C7", 1f) {
+                    UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, partFile)
+                })
+            }
+
+            buttons.addView(UiComponents.compactRowButton(activity, "RIMUOVI", "#991B1B", 1f) {
+                Ed2kKadManager.removeTransfer(transfer.md4Hash, deletePart = false)
                 refreshFiles(activity)
-            }
-            is Ed2kTransferState.Error -> {
-                activeEd2kTitleInFiles.text = state.message
-            }
+            })
+
+            row.addView(buttons)
+            activeEd2kPreviewHolder.addView(row)
         }
     }
 
