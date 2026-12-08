@@ -109,9 +109,21 @@ object NetworksScreenBuilder {
                         activity.btnGlobalConnectToggle.setBackgroundColor(Color.parseColor("#DC2626"))
 
                         val summary = when (activity.selectedEd2kConnectionMode) {
-                            1 -> "Solo Server eD2K: $serversCount Server ($totalUsers ut.)"
-                            2 -> "Solo Rete KAD: $nodesCount Nodi attivi"
-                            else -> "eD2K: $serversCount Server ($totalUsers ut.) | KAD: $nodesCount nodi"
+                            1 -> if (Ed2kKadManager.isConnected) {
+                                "Solo Server eD2K: $serversCount Server verificati ($totalUsers ut.)"
+                            } else {
+                                "Solo Server eD2K: nessun server raggiungibile ($serversCount in lista)"
+                            }
+                            2 -> if (Ed2kKadManager.isConnected) {
+                                "Solo Rete KAD: $nodesCount nodi in tabella"
+                            } else {
+                                "Solo Rete KAD: bootstrap incompleto ($nodesCount nodi)"
+                            }
+                            else -> if (Ed2kKadManager.isConnected) {
+                                "eD2K: $serversCount Server verificati ($totalUsers ut.) | KAD: $nodesCount nodi"
+                            } else {
+                                "eD2K: nessun server raggiungibile ($serversCount in lista) | KAD: $nodesCount nodi"
+                            }
                         }
                         activity.topStatusBanner.text = summary
                         P2PEngineService.updateNotificationStatus(activity, summary)
