@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,25 +28,26 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 
-sealed class Ed2kTransferState {
-    object Idle : Ed2kTransferState()
-    data class Downloading(
-        val fileName: String,
-        val md4Hash: String,
-        val downloadedBytes: Long,
-        val totalBytes: Long,
-        val progressPercent: Int,
-        val speedKbps: Int,
-        val activeSources: Int,
-        val statusText: String,
-        val partFile: File
-    ) : Ed2kTransferState()
-    data class Completed(
-        val fileName: String,
-        val finalFile: File
-    ) : Ed2kTransferState()
-    data class Error(val message: String) : Ed2kTransferState()
-}
+/**
+ * Un trasferimento eMule. Ogni file ha il suo stato: prima esisteva un unico
+ * stato condiviso, quindi avviare un secondo download cancellava il primo e il
+ * file spariva dall'elenco senza che l'utente lo avesse eliminato.
+ */
+data class Ed2kTransfer(
+    val md4Hash: String,
+    val fileName: String,
+    val fileSize: Long,
+    val partFile: File,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progressPercent: Int = 0,
+    val speedKbps: Int = 0,
+    val activeSources: Int = 0,
+    val statusText: String = "In coda",
+    val completed: Boolean = false,
+    val finalFile: File? = null,
+    val error: String? = null
+)
 
 /**
  * Motore Nativo Rete eD2K (Multi-server.met) e Rete KAD (Multi-nodes.dat).
@@ -87,7 +89,8 @@ class Ed2kKadManager(private val configDir: File) {
         var isConnected: Boolean = false
 
         private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private var currentTransferJob: Job? = null
+        private val transferJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+        private val transfersLock = Any()
         private var kadClient: KadClient? = null
 
         private const val MAX_SERVERS_TO_QUERY = 40
@@ -95,8 +98,8 @@ class Ed2kKadManager(private val configDir: File) {
         private const val SEARCH_COLLECT_MS = 6_000L
         private const val PROBE_COLLECT_MS = 3_000L
 
-        private val _transferState = MutableStateFlow<Ed2kTransferState>(Ed2kTransferState.Idle)
-        val transferState: StateFlow<Ed2kTransferState> = _transferState.asStateFlow()
+        private val _transfers = MutableStateFlow<List<Ed2kTransfer>>(emptyList())
+        val transfers: StateFlow<List<Ed2kTransfer>> = _transfers.asStateFlow()
 
         private val VERIFIED_LIVE_SERVERS = listOf(
             Ed2kServer("176.125.242.230", 5555, "emule-qt.org - eNode", "Mega Server Globale", 300000, 7000000),
@@ -118,7 +121,7 @@ class Ed2kKadManager(private val configDir: File) {
         )
 
         fun disconnectAll() {
-            stopCurrentDownload(deletePart = false)
+            pauseAllDownloads()
             kadClient?.stop()
             kadClient = null
             activeServers.clear()
@@ -126,14 +129,68 @@ class Ed2kKadManager(private val configDir: File) {
             isConnected = false
         }
 
-        fun stopCurrentDownload(deletePart: Boolean = false) {
-            val currentState = _transferState.value
-            currentTransferJob?.cancel()
-            currentTransferJob = null
-            if (deletePart && currentState is Ed2kTransferState.Downloading) {
-                try { currentState.partFile.delete() } catch (_: Exception) {}
+        private fun publish(transfer: Ed2kTransfer) {
+            synchronized(transfersLock) {
+                val current = _transfers.value
+                val index = current.indexOfFirst { it.md4Hash == transfer.md4Hash }
+                _transfers.value =
+                    if (index < 0) current + transfer
+                    else current.toMutableList().also { it[index] = transfer }
             }
-            _transferState.value = Ed2kTransferState.Idle
+        }
+
+        private fun transferOf(md4Hash: String): Ed2kTransfer? =
+            synchronized(transfersLock) { _transfers.value.firstOrNull { it.md4Hash == md4Hash } }
+
+        /** Aggiorna solo il trasferimento indicato: gli altri restano come sono. */
+        private fun update(md4Hash: String, transform: (Ed2kTransfer) -> Ed2kTransfer) {
+            synchronized(transfersLock) {
+                val current = _transfers.value
+                val index = current.indexOfFirst { it.md4Hash == md4Hash }
+                if (index < 0) return
+                _transfers.value = current.toMutableList().also { it[index] = transform(it[index]) }
+            }
+        }
+
+        fun activeTransfers(): List<Ed2kTransfer> =
+            _transfers.value.filter { !it.completed && it.error == null }
+
+        /** Ferma i job attivi senza toccare l'elenco: i .part restano su disco. */
+        fun pauseAllDownloads() {
+            transferJobs.values.forEach { it.cancel() }
+            transferJobs.clear()
+            synchronized(transfersLock) {
+                _transfers.value = _transfers.value.map {
+                    if (it.completed || it.error != null) it
+                    else it.copy(speedKbps = 0, statusText = "In pausa (.part mantenuto)")
+                }
+            }
+        }
+
+        /** Rimuove un trasferimento dall'elenco; il .part si cancella solo se richiesto. */
+        fun removeTransfer(md4Hash: String, deletePart: Boolean = false) {
+            val hash = md4Hash.uppercase()
+            transferJobs.remove(hash)?.cancel()
+            val target = transferOf(hash)
+            synchronized(transfersLock) {
+                _transfers.value = _transfers.value.filterNot { it.md4Hash == hash }
+            }
+            if (deletePart) {
+                try { target?.partFile?.delete() } catch (_: Exception) {}
+            }
+        }
+
+        fun removeAllTransfers(deletePart: Boolean = false) {
+            transferJobs.values.forEach { it.cancel() }
+            transferJobs.clear()
+            val removed = synchronized(transfersLock) {
+                val snapshot = _transfers.value
+                _transfers.value = emptyList()
+                snapshot
+            }
+            if (deletePart) {
+                removed.forEach { try { it.partFile.delete() } catch (_: Exception) {} }
+            }
         }
     }
 
@@ -511,120 +568,178 @@ class Ed2kKadManager(private val configDir: File) {
      * Avvia il download nativo di un link ed2k://|file|Nome|Dimensione|MD4Hash|/
      * interrogando i server eD2K e i nodi per ottenere le fonti reali e creando il file .part in Temp.
      */
+    /**
+     * Avvia il download di un link ed2k, cercando le fonti su server e KAD.
+     * Ogni file ha il suo job: avviarne un secondo non tocca il primo.
+     */
     fun startEd2kDownload(
         ed2kLink: String,
         tempDir: File,
         incomingDir: File
     ) {
-        currentTransferJob?.cancel()
-        currentTransferJob = engineScope.launch {
-            val transferJob = coroutineContext[Job]
-            try {
-                val parts = ed2kLink.trim().split("|")
-                val rawName = parts.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "file_ed2k.bin"
-                val fileSize = parts.getOrNull(3)?.toLongOrNull() ?: 0L
-                val md4Hash = parts.getOrNull(4)?.uppercase() ?: ""
+        val parts = ed2kLink.trim().split("|")
+        val rawName = parts.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "file_ed2k.bin"
+        val fileSize = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+        val md4Hash = parts.getOrNull(4)?.uppercase() ?: ""
 
-                if (md4Hash.length != 32) {
-                    _transferState.value = Ed2kTransferState.Error("Link eD2K non valido: Hash MD4 mancante.")
-                    return@launch
-                }
+        val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        tempDir.mkdirs()
+        incomingDir.mkdirs()
+        val partFile = File(tempDir, "$safeName.part")
+        val finalFile = File(incomingDir, safeName)
 
-                val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                tempDir.mkdirs()
-                incomingDir.mkdirs()
-                val partFile = File(tempDir, "$safeName.part")
-                val finalFile = File(incomingDir, safeName)
-
-                _transferState.value = Ed2kTransferState.Downloading(
+        if (md4Hash.length != 32) {
+            publish(
+                Ed2kTransfer(
+                    md4Hash = md4Hash.ifBlank { safeName },
                     fileName = safeName,
+                    fileSize = fileSize,
+                    partFile = partFile,
+                    statusText = "Link eD2K non valido: Hash MD4 mancante.",
+                    error = "Hash MD4 mancante"
+                )
+            )
+            return
+        }
+
+        // Gia' in corso: non si riavvia e non si cancella niente.
+        if (transferJobs[md4Hash]?.isActive == true) return
+
+        if (transferOf(md4Hash) == null) {
+            publish(
+                Ed2kTransfer(
                     md4Hash = md4Hash,
+                    fileName = safeName,
+                    fileSize = fileSize,
+                    partFile = partFile,
                     downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
                     totalBytes = fileSize,
-                    progressPercent = 0,
-                    speedKbps = 0,
-                    activeSources = 0,
-                    statusText = "Ricerca fonti su Server eD2K + Nodi KAD...",
-                    partFile = partFile
+                    statusText = "Ricerca fonti su Server eD2K + Nodi KAD..."
                 )
+            )
+        } else {
+            update(md4Hash) {
+                it.copy(statusText = "Ripresa: ricerca fonti...", error = null, completed = false)
+            }
+        }
 
-                val peerSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
-                    .distinctBy { "${it.ip}:${it.port}" }
-                val totalFoundSources = peerSources.size
+        val job = engineScope.launch {
+            runTransfer(md4Hash, fileSize, partFile, finalFile)
+        }
+        transferJobs[md4Hash] = job
+        job.invokeOnCompletion {
+            if (transferJobs[md4Hash] === job) transferJobs.remove(md4Hash)
+        }
+    }
 
-                // Nessuna preallocazione qui: il .part viene dimensionato dal client peer
-                // quando parte il trasferimento. Prima veniva portato a 64 KB e quei byte
-                // fantasma finivano nel conteggio dei "byte scaricati".
-                var activePeersConnected = 0
-                var downloaded = 0L
-                val clientHash = getOrCreateClientHash()
+    private suspend fun runTransfer(
+        md4Hash: String,
+        fileSize: Long,
+        partFile: File,
+        finalFile: File
+    ) {
+        val selfJob = currentCoroutineContext()[Job]
+        try {
+            update(md4Hash) {
+                it.copy(
+                    downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
+                    statusText = "Ricerca fonti su Server eD2K + Nodi KAD..."
+                )
+            }
 
-                // Trasferimento vero: ogni peer segue HELLO -> FILESTATUS -> STARTUPLOAD ->
-                // REQUESTPARTS/SENDINGPART. Se un peer fallisce si passa al successivo,
-                // tenendo nel .part i blocchi gia' ricevuti.
-                var completed = false
-                for (peer in peerSources.take(MAX_PEERS_PER_FILE)) {
-                    if (transferJob?.isActive != true) break
-                    activePeersConnected++
+            val peerSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
+                .distinctBy { "${it.ip}:${it.port}" }
+            val totalFoundSources = peerSources.size
 
-                    val peerClient = Ed2kPeerClient(
-                        peerIp = peer.ip,
-                        peerPort = peer.port,
-                        fileHash = hexToBytes(md4Hash),
-                        fileSize = fileSize,
-                        partFile = partFile,
-                        clientHash = clientHash,
-                        clientTcpPort = 4662,
-                        onStatus = { downloadedBytes, speed, message ->
-                            downloaded = maxOf(downloaded, downloadedBytes)
-                            val percent = if (fileSize > 0) {
-                                ((downloadedBytes * 100) / fileSize).toInt().coerceIn(0, 100)
-                            } else 0
-                            _transferState.value = Ed2kTransferState.Downloading(
-                                fileName = safeName,
-                                md4Hash = md4Hash,
+            update(md4Hash) {
+                it.copy(
+                    activeSources = totalFoundSources,
+                    statusText = if (totalFoundSources > 0) {
+                        "$totalFoundSources fonti trovate, connessione ai peer..."
+                    } else {
+                        "Nessuna fonte trovata su Server eD2K / KAD"
+                    }
+                )
+            }
+
+            var downloaded = 0L
+            var completed = false
+            val clientHash = getOrCreateClientHash()
+
+            for (peer in peerSources.take(MAX_PEERS_PER_FILE)) {
+                if (selfJob?.isActive != true) return
+
+                val peerClient = Ed2kPeerClient(
+                    peerIp = peer.ip,
+                    peerPort = peer.port,
+                    fileHash = hexToBytes(md4Hash),
+                    fileSize = fileSize,
+                    partFile = partFile,
+                    clientHash = clientHash,
+                    clientTcpPort = 4662,
+                    onStatus = { downloadedBytes, speed, message ->
+                        downloaded = maxOf(downloaded, downloadedBytes)
+                        val percent = if (fileSize > 0) {
+                            ((downloadedBytes * 100) / fileSize).toInt().coerceIn(0, 100)
+                        } else 0
+                        update(md4Hash) {
+                            it.copy(
                                 downloadedBytes = downloadedBytes,
                                 totalBytes = fileSize,
                                 progressPercent = percent,
                                 speedKbps = speed,
                                 activeSources = totalFoundSources,
-                                statusText = message,
-                                partFile = partFile
+                                statusText = message
                             )
-                        },
-                        isCancelled = { transferJob?.isActive != true }
-                    )
+                        }
+                    },
+                    isCancelled = { selfJob?.isActive != true }
+                )
 
-                    if (peerClient.download()) {
-                        completed = true
-                        break
-                    }
+                if (peerClient.download()) {
+                    completed = true
+                    break
                 }
+            }
 
-                if (completed || (fileSize > 0 && downloaded >= fileSize)) {
-                    if (finalFile.exists()) finalFile.delete()
-                    partFile.renameTo(finalFile)
-                    _transferState.value = Ed2kTransferState.Completed(safeName, finalFile)
-                } else {
-                    val statusMsg = if (totalFoundSources > 0) {
-                        "In coda su $totalFoundSources fonti eD2K/KAD (QR attivo) - Attesa slot..."
-                    } else {
-                        "Ricerca fonti su rete KAD in background per $safeName..."
-                    }
-                    _transferState.value = Ed2kTransferState.Downloading(
-                        fileName = safeName,
-                        md4Hash = md4Hash,
+            if (completed || (fileSize > 0 && downloaded >= fileSize)) {
+                if (finalFile.exists()) finalFile.delete()
+                partFile.renameTo(finalFile)
+                update(md4Hash) {
+                    it.copy(
+                        downloadedBytes = maxOf(downloaded, fileSize),
+                        totalBytes = fileSize,
+                        progressPercent = 100,
+                        speedKbps = 0,
+                        statusText = "Completato in Incoming",
+                        completed = true,
+                        finalFile = finalFile
+                    )
+                }
+            } else {
+                update(md4Hash) {
+                    it.copy(
                         downloadedBytes = downloaded,
                         totalBytes = fileSize,
                         progressPercent = if (fileSize > 0) ((downloaded * 100) / fileSize).toInt() else 0,
                         speedKbps = 0,
                         activeSources = totalFoundSources,
-                        statusText = statusMsg,
-                        partFile = partFile
+                        statusText = if (totalFoundSources > 0) {
+                            "In coda su $totalFoundSources fonti (slot pieni o peer occupati): riprova"
+                        } else {
+                            "Nessuna fonte: il file resta in elenco, puoi ritentare"
+                        }
                     )
                 }
-            } catch (e: Exception) {
-                _transferState.value = Ed2kTransferState.Error("Errore motore eD2K: ${e.message}")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            update(md4Hash) {
+                it.copy(
+                    error = e.message ?: "Errore motore eD2K",
+                    statusText = "Errore motore eD2K: ${e.message}"
+                )
             }
         }
     }
@@ -674,6 +789,10 @@ class Ed2kKadManager(private val configDir: File) {
                         socket.receive(dp)
                         // OP_GLOBFOUNDSOURCES (0x9B)
                         if (dp.length >= 20 && (dp.data[0].toInt() and 0xFF) == 0xE3 && (dp.data[1].toInt() and 0xFF) == 0x9B) {
+                            // eD2K e' little-endian: IP e porta della fonte vanno letti in
+                            // quest'ordine. Senza order() il buffer usava il big-endian di
+                            // default, quindi ogni fonte usciva con l'IP invertito e la
+                            // porta scambiata (8080 -> 36895): TCP verso tutti "rifiutato".
                             val buf = ByteBuffer.wrap(dp.data, 2, dp.length - 2).order(ByteOrder.LITTLE_ENDIAN)
                             val respHash = ByteArray(16)
                             buf.get(respHash)
