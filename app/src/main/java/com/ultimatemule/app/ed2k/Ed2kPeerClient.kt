@@ -312,12 +312,17 @@ class Ed2kPeerClient(
         body.w32(2L)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        body.w8(0x82)                 // 0x02 string | 0x80 nome = ID numerico
+        // Formato VECCHIO dei tag (obbligatorio in OP_HELLO/HELLOANSWER,
+        // prima che il peer sappia che supportiamo i tag compatti): il nome
+        // e' una stringa con lunghezza uint16, anche per gli ID numerici.
+        body.w8(0x02)                 // TAGTYPE_STRING
+        body.w16(1)                   // lunghezza del nome
         body.w8(0x01)                 // CT_NAME
-        body.w16(name.size)
+        body.w16(name.size)           // lunghezza del valore
         body.write(name)
 
-        body.w8(0x83)                 // 0x03 uint32 | 0x80
+        body.w8(0x03)                 // TAGTYPE_UINT32
+        body.w16(1)                   // lunghezza del nome
         body.w8(0x11)                 // CT_VERSION
         body.w32(0x3DL)               // 0.61
 
@@ -336,14 +341,16 @@ class Ed2kPeerClient(
         body.w32(2L)                  // numero di tag (uint32)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        body.w8(0x82)                 // string | nome = ID numerico
+        body.w8(0x02)                 // TAGTYPE_STRING (formato vecchio)
+        body.w16(1)                   // lunghezza del nome
         body.w8(0x01)                 // CT_NAME
-        body.w16(name.size)
+        body.w16(name.size)           // lunghezza del valore
         body.write(name)
 
-        body.w8(0x83)
+        body.w8(0x03)                 // TAGTYPE_UINT32 (formato vecchio)
+        body.w16(1)                   // lunghezza del nome
         body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3DL)
+        body.w32(0x3DL)               // 0.61
 
         body.w32(0L)                  // server IP (sconosciuto)
         body.w16(0)                   // server porta
