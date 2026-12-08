@@ -65,8 +65,10 @@ class KadRoutingTable(private val localId: ByteArray) {
             val bucket = buckets[index]
             val existing = bucket.firstOrNull { it.id.contentEquals(contact.id) }
             if (existing != null) {
-                existing.lastSeen = System.currentTimeMillis()
-                existing.failures = 0
+                // Non si azzera nulla: comparire in una lista di qualcun altro non
+                // prova che il nodo sia vivo. Solo una risposta diretta (markAlive)
+                // lo conferma, altrimenti un nodo morto resterebbe per sempre
+                // occupando un posto nel bucket.
                 return false
             }
             if (bucket.size >= 20) {
@@ -131,9 +133,43 @@ class KadRoutingTable(private val localId: ByteArray) {
 
     fun size(): Int = synchronized(lock) { buckets.sumOf { it.size } }
 
-    fun markFailure(contact: KadContact) {
-        contact.failures++
-        contact.lastSeen = System.currentTimeMillis()
+    /** Il nodo ha risposto da questo indirizzo: e' vivo, i fallimenti si azzerano. */
+    fun markAlive(ip: String, udpPort: Int) {
+        synchronized(lock) {
+            for (bucket in buckets) {
+                val contact = bucket.firstOrNull { it.ip == ip && it.udpPort == udpPort } ?: continue
+                contact.lastSeen = System.currentTimeMillis()
+                contact.failures = 0
+                return
+            }
+        }
+    }
+
+    /**
+     * Nessuna risposta da questo indirizzo entro il timeout.
+     * `lastSeen` non viene toccato: e' l'ultima volta che il nodo ha risposto.
+     */
+    fun markFailure(ip: String, udpPort: Int) {
+        synchronized(lock) {
+            for (bucket in buckets) {
+                val contact = bucket.firstOrNull { it.ip == ip && it.udpPort == udpPort } ?: continue
+                contact.failures++
+                return
+            }
+        }
+    }
+
+    /** Contatti che hanno superato il numero massimo di richieste senza risposta. */
+    fun contactsToPurge(maxFailures: Int): List<KadContact> =
+        synchronized(lock) { buckets.flatMap { it.toList() }.filter { it.failures >= maxFailures } }
+
+    fun remove(id: ByteArray): Boolean = synchronized(lock) {
+        for (bucket in buckets) {
+            val contact = bucket.firstOrNull { it.id.contentEquals(id) } ?: continue
+            bucket.remove(contact)
+            return true
+        }
+        false
     }
 
     /** Indice del bucket = numero di bit iniziali uguali tra i due ID. */
@@ -312,6 +348,21 @@ class KadClient(
         /** Nodi a cui si chiede il refresh di un singolo bucket. */
         private const val REQUESTS_PER_BUCKET = 3
 
+        /** Nessuna risposta entro questo tempo = richiesta fallita. */
+        private const val ACK_TIMEOUT_MS = 12_000L
+
+        /** Dopo 3 richieste senza risposta il contatto esce dalla tabella. */
+        private const val MAX_FAILURES = 3
+
+        /** Un contatto non risentito da 15 minuti va interrogato con un HELLO. */
+        private const val IDLE_PING_MS = 15 * 60 * 1000L
+        private const val MAX_PINGS_PER_CYCLE = 5
+
+        /** Limiti della ricerca di nodi per un target (0x21/0x29 a catena). */
+        private const val MAX_LOOKUP_REQUESTS = 9
+        private const val LOOKUP_TTL_MS = 20_000L
+        private const val LOOKUP_NEXT_HOP = 3
+
         private const val TAG_FILENAME = 0x01
         private const val TAG_FILESIZE = 0x02
         private const val TAG_SOURCES = 0x15
@@ -342,6 +393,18 @@ class KadClient(
 
     var localId: ByteArray = ByteArray(16)
         private set
+
+    /** Richieste in attesa di risposta: indirizzo -> scadenza. */
+    private val pending = ConcurrentHashMap<String, Long>()
+
+    /** Ricerche di nodi in corso, per chiave (target in esadecimale). */
+    private val lookups = ConcurrentHashMap<String, Lookup>()
+
+    /** Stato di una ricerca di nodi a catena: chi ho gia' interrogato, quante richieste. */
+    private class Lookup(val target: ByteArray, val startedAt: Long) {
+        val queried = HashSet<String>()
+        var requests = 0
+    }
 
     /** Ultimo refresh inviato per ciascun bucket (epoch ms, 0 = mai). */
     private val bucketRefreshedAt = LongArray(128)
@@ -413,6 +476,8 @@ class KadClient(
         socket = null
         table = null
         collectors.clear()
+        pending.clear()
+        lookups.clear()
     }
 
     // ------------------------------------------------------------------ ricerca
@@ -512,6 +577,11 @@ class KadClient(
         val sourcePort = packet.port
         if (sourcePort <= 0) return
 
+        // Una risposta da questo indirizzo vale come prova di vita: annulla i fallimenti.
+        if (pending.remove("$ip:$sourcePort") != null) {
+            table?.markAlive(ip, sourcePort)
+        }
+
         val data = packet.data
         val protocol = data[0].toInt() and 0xFF
 
@@ -587,6 +657,7 @@ class KadClient(
         }
 
         if (added > 0) {
+            onLog("Kad: +$added contatti dal bootstrap (totale ${routing.size()})")
             val hello = buildHello(OP_HELLO_REQ)
             routing.randomContacts(5).forEach { send(hello, it) }
         }
@@ -638,26 +709,43 @@ class KadClient(
      */
     private fun refreshBuckets(routing: KadRoutingTable) {
         val now = System.currentTimeMillis()
-        var sent = 0
+        var requests = 0
+        var bucketsTouched = 0
+        var emptyBuckets = 0
 
         // i bucket aggiornati meno di recente hanno la precedenza
         val order = (0 until 128).sortedBy { bucketRefreshedAt[it] }
 
         for (index in order) {
-            if (sent >= BUCKETS_PER_CYCLE) break
+            if (bucketsTouched >= BUCKETS_PER_CYCLE) break
             val last = bucketRefreshedAt[index]
             if (last != 0L && now - last < BUCKET_REFRESH_INTERVAL_MS) continue
 
-            val contacts = routing.bucketContacts(index)
-            if (contacts.isEmpty()) continue
-
             val target = routing.randomIdInBucket(index, refreshRandom) ?: continue
-            contacts.take(REQUESTS_PER_BUCKET).forEach { contact ->
-                send(buildFindNodeRequest(target, contact.id), contact)
+
+            // Bucket vuoto: non c'e' nessuno al suo interno da interrogare, quindi
+            // la richiesta va ai nodi piu' vicini al target in tutta la tabella.
+            // Saltarlo lascerebbe il bucket vuoto per sempre.
+            val inside = routing.bucketContacts(index)
+            val contacts = inside.ifEmpty { routing.closestTo(target, REQUESTS_PER_BUCKET) }.take(REQUESTS_PER_BUCKET)
+            if (contacts.isEmpty()) continue
+            if (inside.isEmpty()) emptyBuckets++
+
+            contacts.forEach { contact ->
+                sendTracked(buildFindNodeRequest(target, contact.id), contact)
+                requests++
             }
 
+            // Da qui la ricerca prosegue: ogni 0x29 porta al salto successivo.
+            registerLookup(target, contacts)
+
             bucketRefreshedAt[index] = now
-            sent++
+            bucketsTouched++
+        }
+
+        if (requests > 0) {
+            val emptyNote = if (emptyBuckets > 0) ", $emptyBuckets vuoti" else ""
+            onLog("Kad: refresh di $bucketsTouched bucket$emptyNote, $requests richieste 0x21 inviate")
         }
     }
 
@@ -689,6 +777,7 @@ class KadClient(
 
         // <target 16><count 1><contatti 25>*, come KADEMLIA_RES_DEPRECATED in opcodes.h.
         if (payload.size < 17) return
+        val target = payload.copyOfRange(0, 16)
         val count = payload[16].toInt() and 0xFF
         var offset = 17
         val fresh = ArrayList<KadContact>(count)
@@ -700,11 +789,16 @@ class KadClient(
             if (routing.add(contact)) fresh.add(contact)
         }
 
-        // I nuovi nodi vanno salutati, altrimenti non ci mettono nella loro tabella.
         if (fresh.isNotEmpty()) {
+            onLog("Kad: +${fresh.size} contatti dalla risposta 0x29 (totale ${routing.size()})")
+
+            // I nuovi nodi vanno salutati, altrimenti non ci mettono nella loro tabella.
             val hello = buildHello(OP_HELLO_REQ)
-            fresh.take(3).forEach { send(hello, it) }
+            fresh.take(3).forEach { sendTracked(hello, it) }
         }
+
+        // La ricerca non finisce qui: si prosegue verso i nodi piu' vicini al target.
+        continueLookup(target, routing)
     }
 
     private fun handleSearchRes(payload: ByteArray, ip: String) {
@@ -885,20 +979,23 @@ class KadClient(
             tick++
 
             val routing = table ?: continue
-            val contacts = routing.allContacts()
-            if (contacts.isEmpty()) continue
 
-            // keep-alive: HELLO a 3 contatti scelti a caso
-            val hello = buildHello(OP_HELLO_REQ)
-            routing.randomContacts(3).forEach { send(hello, it) }
+            // 1. chi non ha risposto entro il timeout e' un fallimento; a 3 esce
+            sweepTimeouts(routing)
 
-            // refresh dei bucket piu' vecchi con KADEMLIA2_REQ
+            // 2. keep-alive: HELLO ai contatti che non si sentono da troppo tempo
+            pingIdleContacts(routing)
+
+            // 3. refresh dei bucket piu' vecchi con KADEMLIA2_REQ
             refreshBuckets(routing)
 
-            // ogni 5 minuti: nuovo bootstrap per riempire la tabella
+            // 4. ricerche di nodi rimaste appese
+            expireLookups()
+
+            // 5. ogni 5 minuti: nuovo bootstrap per riempire la tabella
             if (tick % 10 == 0) {
                 val request = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
-                routing.randomContacts(10).forEach { send(request, it) }
+                routing.randomContacts(10).forEach { sendTracked(request, it) }
             }
         }
     }
@@ -936,6 +1033,106 @@ class KadClient(
 
     private fun send(packet: ByteArray, contact: KadContact) {
         sendTo(packet, contact.ip, contact.udpPort)
+    }
+
+    /**
+     * Invia una richiesta che si aspetta una risposta: se non arriva entro il
+     * timeout, il contatto accumula un fallimento (e dopo MAX_FAILURES esce).
+     */
+    private fun sendTracked(packet: ByteArray, contact: KadContact) {
+        pending["${contact.ip}:${contact.udpPort}"] = System.currentTimeMillis() + ACK_TIMEOUT_MS
+        send(packet, contact)
+    }
+
+    /** Controlla le richieste scadute, marca i fallimenti e rimuove i nodi morti. */
+    private fun sweepTimeouts(routing: KadRoutingTable) {
+        val now = System.currentTimeMillis()
+        var failed = 0
+
+        val iterator = pending.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value > now) continue
+            iterator.remove()
+
+            val parts = entry.key.split(":")
+            if (parts.size == 2) {
+                val port = parts[1].toIntOrNull() ?: continue
+                routing.markFailure(parts[0], port)
+                failed++
+            }
+        }
+
+        if (failed == 0) return
+
+        val dead = routing.contactsToPurge(MAX_FAILURES)
+        dead.forEach { routing.remove(it.id) }
+
+        onLog(
+            "Kad: $failed richieste senza risposta" +
+                if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
+        )
+    }
+
+    /** HELLO ai contatti che non si fanno sentire da troppo tempo. */
+    private fun pingIdleContacts(routing: KadRoutingTable) {
+        val now = System.currentTimeMillis()
+        val idle = routing.allContacts()
+            .filter { now - it.lastSeen > IDLE_PING_MS }
+            .sortedBy { it.lastSeen }
+            .take(MAX_PINGS_PER_CYCLE)
+
+        if (idle.isEmpty()) return
+
+        val hello = buildHello(OP_HELLO_REQ)
+        idle.forEach { sendTracked(hello, it) }
+    }
+
+    private fun registerLookup(target: ByteArray, firstHop: List<KadContact>) {
+        val lookup = Lookup(target, System.currentTimeMillis())
+        firstHop.forEach { lookup.queried.add(it.id.toHex()) }
+        lookup.requests = firstHop.size
+        lookups[target.toHex()] = lookup
+    }
+
+    /**
+     * Dopo una 0x29 si prosegue la ricerca: i contatti piu' vicini al target che non
+     * sono ancora stati interrogati ricevono una nuova 0x21. Si ferma a
+     * MAX_LOOKUP_REQUESTS richieste o quando non ci sono piu' nodi piu' vicini.
+     */
+    private fun continueLookup(target: ByteArray, routing: KadRoutingTable) {
+        val key = target.toHex()
+        val lookup = lookups[key] ?: return
+
+        val expired = System.currentTimeMillis() - lookup.startedAt > LOOKUP_TTL_MS
+        if (expired || lookup.requests >= MAX_LOOKUP_REQUESTS) {
+            lookups.remove(key)
+            return
+        }
+
+        val next = routing.closestTo(target, LOOKUP_NEXT_HOP * 4)
+            .filter { lookup.queried.add(it.id.toHex()) }
+            .take(LOOKUP_NEXT_HOP)
+
+        if (next.isEmpty()) {
+            lookups.remove(key)
+            return
+        }
+
+        next.forEach { contact ->
+            sendTracked(buildFindNodeRequest(target, contact.id), contact)
+            lookup.requests++
+        }
+
+        onLog("Kad: ricerca nodi ${key.take(8)}..., salto a ${next.size} contatti (${lookup.requests} richieste)")
+    }
+
+    private fun expireLookups() {
+        val now = System.currentTimeMillis()
+        val iterator = lookups.entries.iterator()
+        while (iterator.hasNext()) {
+            if (now - iterator.next().value.startedAt > LOOKUP_TTL_MS) iterator.remove()
+        }
     }
 
     private fun sendTo(packet: ByteArray, ip: String, port: Int) {
