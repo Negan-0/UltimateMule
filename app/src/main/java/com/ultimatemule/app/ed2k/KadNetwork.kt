@@ -465,7 +465,7 @@ class KadClient(
 
         receiveJob = scope.launch { receiveLoop(sock, myGeneration) }
 
-        val seeds = routing.randomContacts(20)
+        val seeds = routing.randomContacts(40)
         for (seed in seeds) {
             send(buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0)), seed)
         }
@@ -694,6 +694,8 @@ class KadClient(
             onLog("Kad: +$added contatti dal bootstrap (totale ${routing.size()})")
             val hello = buildHello(OP_HELLO_REQ)
             routing.randomContacts(5).forEach { send(hello, it) }
+        } else {
+            onLog("Kad: bootstrap da $ip:$sourcePort senza nuovi contatti (totale ${routing.size()})")
         }
     }
 
