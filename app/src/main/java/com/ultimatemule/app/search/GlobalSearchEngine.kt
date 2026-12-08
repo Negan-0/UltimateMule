@@ -593,3 +593,4 @@ class GlobalSearchEngine(private val configDir: File) {
         else String.format("%.1f MB", mb)
     }
 }
+                            
