@@ -1,0 +1,865 @@
+package com.ultimatemule.app.ed2k
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.InflaterInputStream
+
+/** Un contatto della rete Kad (un altro client eMule). */
+data class KadContact(
+    val id: ByteArray,
+    val ip: String,
+    val udpPort: Int,
+    val tcpPort: Int,
+    val version: Int,
+    var lastSeen: Long = System.currentTimeMillis(),
+    var failures: Int = 0
+)
+
+/** File trovato tramite una ricerca per keyword su Kad. */
+data class KadFileHit(
+    val hashHex: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val sources: Int,
+    val completeSources: Int
+)
+
+/** Fonte (client) trovata tramite una ricerca per fonte su Kad. */
+data class KadSourceHit(
+    val ip: String,
+    val port: Int
+)
+
+/**
+ * Tabella di routing Kademlia semplificata ma corretta:
+ * 128 bucket (uno per bit del prefisso XOR), massimo 20 contatti per bucket,
+ * ricerca dei K contatti piu' vicini al target per distanza XOR.
+ */
+class KadRoutingTable(private val localId: ByteArray) {
+
+    private val buckets = Array(128) { mutableListOf<KadContact>() }
+    private val lock = Any()
+
+    fun add(contact: KadContact): Boolean {
+        if (contact.id.size != 16) return false
+        if (contact.ip.isBlank() || contact.udpPort <= 0) return false
+
+        val index = bucketIndex(contact.id)
+        if (index < 0) return false
+
+        synchronized(lock) {
+            val bucket = buckets[index]
+            val existing = bucket.firstOrNull { it.id.contentEquals(contact.id) }
+            if (existing != null) {
+                existing.lastSeen = System.currentTimeMillis()
+                existing.failures = 0
+                return false
+            }
+            if (bucket.size >= 20) {
+                // bucket pieno: si scarta il piu' vecchio solo se ha fallito
+                val oldest = bucket.minByOrNull { it.lastSeen } ?: return false
+                if (oldest.failures >= 3) {
+                    bucket.remove(oldest)
+                    bucket.add(contact)
+                    return true
+                }
+                return false
+            }
+            bucket.add(contact)
+            return true
+        }
+    }
+
+    fun closestTo(target: ByteArray, count: Int): List<KadContact> {
+        val snapshot = synchronized(lock) { buckets.flatMap { it.toList() } }
+        return snapshot.sortedWith { left, right -> compareXorDistance(left.id, right.id, target) }
+            .take(count)
+    }
+
+    fun randomContacts(count: Int): List<KadContact> {
+        val snapshot = synchronized(lock) { buckets.flatMap { it.toList() } }
+        return snapshot.shuffled().take(count)
+    }
+
+    fun allContacts(): List<KadContact> = synchronized(lock) { buckets.flatMap { it.toList() } }
+
+    fun size(): Int = synchronized(lock) { buckets.sumOf { it.size } }
+
+    fun markFailure(contact: KadContact) {
+        contact.failures++
+        contact.lastSeen = System.currentTimeMillis()
+    }
+
+    /** Indice del bucket = numero di bit iniziali uguali tra i due ID. */
+    private fun bucketIndex(other: ByteArray): Int {
+        for (i in 0 until 16) {
+            val diff = (localId[i].toInt() xor other[i].toInt()) and 0xFF
+            if (diff != 0) {
+                var bit = 0
+                while (bit < 8 && (diff and (0x80 shr bit)) == 0) bit++
+                val index = i * 8 + bit
+                return if (index in 0 until 128) index else -1
+            }
+        }
+        return -1 // stesso ID del nodo locale
+    }
+
+    /** Distanza XOR: confronto lessicografico dei byte XOR. */
+    private fun compareXorDistance(a: ByteArray, b: ByteArray, target: ByteArray): Int {
+        for (i in 0 until 16) {
+            val da = (a[i].toInt() xor target[i].toInt()) and 0xFF
+            val db = (b[i].toInt() xor target[i].toInt()) and 0xFF
+            if (da != db) return da - db
+        }
+        return 0
+    }
+}
+
+/**
+ * Parser di nodes.dat.
+ *
+ * Esistono due layout in circolazione e vanno riconosciuti, non indovinati:
+ *  - storico:  <version 1><count 4>                     + count * 25 byte
+ *  - v2:       <magic 4><format 4><count 4>             + count * 34 byte
+ *              (record piu' lungo per via di UDP key/IP chiave e flag)
+ * In entrambi i casi il record inizia con: ID 16, IP 4, porta UDP 2, porta TCP 2,
+ * versione Kad 1 (little-endian).
+ * Il layout viene scelto validando le entry (IP pubblici, porte, versione 1..10).
+ */
+object KadNodesDat {
+
+    private const val RECORD_25 = 25
+    private const val RECORD_34 = 34
+
+    fun parse(bytes: ByteArray): List<KadContact> {
+        if (bytes.size < 12) return emptyList()
+
+        parseV2(bytes)?.let { if (it.size >= 5) return it }
+        parseHistoric(bytes)?.let { if (it.size >= 5) return it }
+        return emptyList()
+    }
+
+    private fun readU16(bytes: ByteArray, offset: Int): Int {
+        if (offset + 2 > bytes.size) return 0
+        return (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun readIntLe(bytes: ByteArray, offset: Int): Int {
+        if (offset + 4 > bytes.size) return 0
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
+    private fun ipString(bytes: ByteArray, offset: Int): String {
+        if (offset + 4 > bytes.size) return "0.0.0.0"
+        return "${bytes[offset].toInt() and 0xFF}." +
+            "${bytes[offset + 1].toInt() and 0xFF}." +
+            "${bytes[offset + 2].toInt() and 0xFF}." +
+            "${bytes[offset + 3].toInt() and 0xFF}"
+    }
+
+    private fun parseHistoric(bytes: ByteArray): List<KadContact>? {
+        if (bytes.size < 5) return null
+        val version = bytes[0].toInt() and 0xFF
+        if (version > 2) return null
+        val count = readIntLe(bytes, 1)
+        if (count <= 0 || count > 100_000) return null
+        if (bytes.size < 5 + count * RECORD_25) return null
+        return records(bytes, 5, RECORD_25, count)
+    }
+
+    private fun parseV2(bytes: ByteArray): List<KadContact>? {
+        val format = readIntLe(bytes, 4)
+        if (format != 2) return null
+        val count = readIntLe(bytes, 8)
+        if (count <= 0 || count > 100_000) return null
+        if (bytes.size < 12 + count * RECORD_34) return null
+        return records(bytes, 12, RECORD_34, count)
+    }
+
+    private fun records(bytes: ByteArray, start: Int, recordSize: Int, count: Int): List<KadContact>? {
+        val result = ArrayList<KadContact>(count)
+        var valid = 0
+
+        for (i in 0 until count) {
+            val p = start + i * recordSize
+            if (p + 25 > bytes.size) break
+            val ip = ipString(bytes, p + 16)
+            val udpPort = readU16(bytes, p + 20)
+            val tcpPort = readU16(bytes, p + 22)
+            val version = bytes[p + 24].toInt() and 0xFF
+            val id = bytes.copyOfRange(p, p + 16)
+
+            if (!isPlausible(ip, udpPort, tcpPort, version)) continue
+            if (result.any { it.id.contentEquals(id) }) continue
+
+            result.add(KadContact(id, ip, udpPort, tcpPort, version))
+            valid++
+        }
+
+        // layout sbagliato = quasi nessuna entry valida
+        if (count > 0 && valid * 2 < count) return null
+        return result
+    }
+
+    private fun isPlausible(ip: String, udpPort: Int, tcpPort: Int, version: Int): Boolean {
+        if (udpPort < 1024 || udpPort > 65535) return false
+        if (tcpPort != 0 && (tcpPort < 1024 || tcpPort > 65535)) return false
+        if (version < 1 || version > 10) return false
+
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        val first = parts[0].toIntOrNull() ?: return false
+        val second = parts[1].toIntOrNull() ?: return false
+        if (first == 0 || first == 10 || first == 127 || first >= 224) return false
+        if (first == 192 && second == 168) return false
+        if (first == 172 && second in 16..31) return false
+        return true
+    }
+}
+
+/**
+ * Client Kad2 (rete Kademlia di eMule): bootstrap, tabella di routing,
+ * ricerca per keyword e ricerca per fonti.
+ *
+ * Formato pacchetto Kad: <0xE4><opcode><payload>, interi little-endian.
+ * 0xE5 = payload compresso zlib.
+ */
+class KadClient(
+    private val configDir: File,
+    private val onLog: (String) -> Unit
+) {
+
+    companion object {
+        private const val PROTOCOL = 0xE4
+        private const val PACKED_PROTOCOL = 0xE5
+
+        private const val OP_BOOTSTRAP_REQ = 0x01
+        private const val OP_BOOTSTRAP_RES = 0x09
+        private const val OP_HELLO_REQ = 0x11
+        private const val OP_HELLO_RES = 0x19
+        private const val OP_RES = 0x29
+        private const val OP_SEARCH_KEY_REQ = 0x33
+        private const val OP_SEARCH_SOURCE_REQ = 0x34
+        private const val OP_SEARCH_RES = 0x3B
+        private const val OP_SEARCH_RES_OLD = 0x38
+        private const val OP_PING = 0x60
+        private const val OP_PONG = 0x61
+
+        private const val KAD_VERSION = 0x09
+        private const val CONTACT_SIZE = 25
+        private const val LOCAL_TCP_PORT = 4662
+        private const val MIN_CONTACTS_CONNECTED = 5
+
+        private const val TAG_FILENAME = 0x01
+        private const val TAG_FILESIZE = 0x02
+        private const val TAG_SOURCES = 0x15
+        private const val TAG_COMPLETE_SOURCES = 0x30
+        private const val TAG_FILESIZE_HI = 0x3A
+        private const val TAG_SOURCE_UPORT = 0xFC
+        private const val TAG_SOURCE_PORT = 0xFD
+        private const val TAG_SOURCE_IP = 0xFE
+    }
+
+    private class SearchCollector(val key: ByteArray) {
+        val files = LinkedHashMap<String, KadFileHit>()
+        val sources = LinkedHashMap<String, KadSourceHit>()
+        val answeredBy = HashSet<String>()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val collectors = ConcurrentHashMap<String, SearchCollector>()
+
+    private var socket: DatagramSocket? = null
+    private var receiveJob: Job? = null
+    private var maintenanceJob: Job? = null
+    private var table: KadRoutingTable? = null
+
+    @Volatile
+    private var running = false
+    private var generation = 0
+
+    var localId: ByteArray = ByteArray(16)
+        private set
+
+    fun contactCount(): Int = table?.size() ?: 0
+
+    fun isConnected(): Boolean = contactCount() >= MIN_CONTACTS_CONNECTED
+
+    /**
+     * Avvia il nodo: socket UDP, ID persistente, seed da nodes.dat, bootstrap.
+     * Ritorna il numero di nodi seed caricati.
+     */
+    fun start(nodesDat: File?): Int {
+        stop()
+
+        localId = loadOrCreateId()
+        val routing = KadRoutingTable(localId)
+        table = routing
+
+        val sock = try {
+            DatagramSocket(4672)
+        } catch (_: Exception) {
+            DatagramSocket()
+        }
+        sock.soTimeout = 500
+        socket = sock
+        running = true
+        val myGeneration = ++generation
+
+        var seedCount = 0
+        if (nodesDat != null && nodesDat.exists()) {
+            try {
+                val seeds = KadNodesDat.parse(nodesDat.readBytes())
+                seedCount = seeds.size
+                seeds.take(300).forEach { routing.add(it) }
+                onLog("Kad: $seedCount nodi letti da nodes.dat")
+            } catch (_: Exception) {
+                onLog("Kad: nodes.dat illeggibile")
+            }
+        }
+
+        receiveJob = scope.launch { receiveLoop(sock, myGeneration) }
+
+        val seeds = routing.randomContacts(20)
+        for (seed in seeds) {
+            send(buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0)), seed)
+        }
+
+        maintenanceJob = scope.launch { maintenanceLoop(myGeneration) }
+
+        onLog("Kad: bootstrap inviato a ${seeds.size} nodi (ID ${localId.toHex().take(8)}...)")
+        return seedCount
+    }
+
+    fun stop() {
+        running = false
+        generation++
+        receiveJob?.cancel()
+        maintenanceJob?.cancel()
+        receiveJob = null
+        maintenanceJob = null
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        socket = null
+        table = null
+        collectors.clear()
+    }
+
+    // ------------------------------------------------------------------ ricerca
+
+    /** Ricerca per keyword. Usa un solo termine: e' Kad a indicizzare le parole. */
+    suspend fun searchKeyword(word: String, timeoutMs: Long = 8_000): List<KadFileHit> {
+        val keyword = word.trim().lowercase()
+        if (keyword.toByteArray(Charsets.UTF_8).size < 3) return emptyList()
+
+        // Kad abbina l'hash MD4 della keyword in minuscolo.
+        val key = Md4.hash(keyword.toByteArray(Charsets.UTF_8))
+        val collector = SearchCollector(key)
+        val mapKey = key.toHex()
+        collectors[mapKey] = collector
+
+        try {
+            val nodes = table?.closestTo(key, 8) ?: return emptyList()
+            if (nodes.isEmpty()) return emptyList()
+
+            val request = buildPacket(OP_SEARCH_KEY_REQ, ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put(key)
+                putShort(0.toShort()) // start position, bit alto = espressione di ricerca assente
+            }.array())
+
+            for (node in nodes) send(request, node)
+
+            waitForAnswers(collector, nodes.size, timeoutMs)
+            return collector.files.values.toList()
+        } finally {
+            collectors.remove(mapKey)
+        }
+    }
+
+    /** Ricerca delle fonti di un file (hash MD4 a 16 byte). */
+    suspend fun searchSources(fileHash: ByteArray, timeoutMs: Long = 8_000): List<KadSourceHit> {
+        if (fileHash.size != 16) return emptyList()
+        val collector = SearchCollector(fileHash)
+        val mapKey = fileHash.toHex()
+        collectors[mapKey] = collector
+
+        try {
+            val nodes = table?.closestTo(fileHash, 8) ?: return emptyList()
+            if (nodes.isEmpty()) return emptyList()
+
+            val request = buildPacket(OP_SEARCH_SOURCE_REQ, ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put(fileHash)
+                putShort(0.toShort())
+            }.array())
+
+            for (node in nodes) send(request, node)
+
+            waitForAnswers(collector, nodes.size, timeoutMs)
+            return collector.sources.values.toList()
+        } finally {
+            collectors.remove(mapKey)
+        }
+    }
+
+    private suspend fun waitForAnswers(collector: SearchCollector, expected: Int, timeoutMs: Long) {
+        val startedAt = System.currentTimeMillis()
+        var lastSize = 0
+        var lastChangeAt = startedAt
+
+        while (System.currentTimeMillis() - startedAt < timeoutMs) {
+            delay(200)
+            val size = collector.files.size + collector.sources.size + collector.answeredBy.size
+            if (size != lastSize) {
+                lastSize = size
+                lastChangeAt = System.currentTimeMillis()
+            }
+            if (collector.answeredBy.size >= expected) return
+            // nessuna nuova risposta da 2 secondi: inutile aspettare
+            if (collector.answeredBy.isNotEmpty() && System.currentTimeMillis() - lastChangeAt > 2_000) return
+        }
+    }
+
+    // ------------------------------------------------------------------ ricezione
+
+    private suspend fun receiveLoop(sock: DatagramSocket, myGeneration: Int) {
+        val buffer = ByteArray(8192)
+        while (running && generation == myGeneration && socket === sock) {
+            try {
+                val packet = DatagramPacket(buffer, buffer.size)
+                sock.receive(packet)
+                handle(packet)
+            } catch (_: SocketTimeoutException) {
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handle(packet: DatagramPacket) {
+        val length = packet.length
+        if (length < 2) return
+
+        val ip = packet.address?.hostAddress ?: return
+        val sourcePort = packet.port
+        if (sourcePort <= 0) return
+
+        val data = packet.data
+        val protocol = data[0].toInt() and 0xFF
+
+        val opcode: Int
+        val payload: ByteArray
+        if (protocol == PROTOCOL) {
+            opcode = data[1].toInt() and 0xFF
+            payload = data.copyOfRange(2, length)
+        } else if (protocol == PACKED_PROTOCOL) {
+            val packed = inflate(data, 2, length - 2) ?: return
+            if (packed.isEmpty()) return
+            opcode = packed[0].toInt() and 0xFF
+            payload = packed.copyOfRange(1, packed.size)
+        } else {
+            return
+        }
+
+        when (opcode) {
+            OP_BOOTSTRAP_RES -> handleBootstrapRes(payload, ip, sourcePort)
+            OP_HELLO_RES -> handleHelloAnswer(payload, ip, sourcePort)
+            OP_HELLO_REQ -> sendTo(buildHello(OP_HELLO_RES), ip, sourcePort)
+            OP_RES -> handleNodesRes(payload, ip, sourcePort)
+            OP_SEARCH_RES, OP_SEARCH_RES_OLD -> handleSearchRes(payload, ip)
+            OP_PING -> sendTo(buildPacket(OP_PONG, ByteArray(0)), ip, sourcePort)
+        }
+    }
+
+    private fun handleBootstrapRes(payload: ByteArray, ip: String, sourcePort: Int) {
+        val routing = table ?: return
+
+        // layout A: <count 2> (<contact 25>)*
+        // layout B: <id 16><tcp 2><ver 1><count 2> (<contact 25>)*
+        var headerSize = 0
+        var count = 0
+        var responderId: ByteArray? = null
+        var responderTcp = 0
+        var responderVersion = 0
+
+        if (payload.size >= 2) {
+            val candidate = readU16(payload, 0)
+            if (candidate in 0..1000 && payload.size >= 2 + candidate * CONTACT_SIZE) {
+                headerSize = 2
+                count = candidate
+            }
+        }
+        if (headerSize == 0 && payload.size >= 21) {
+            val candidate = readU16(payload, 19)
+            if (candidate in 0..1000 && payload.size >= 21 + candidate * CONTACT_SIZE) {
+                headerSize = 21
+                count = candidate
+                responderId = payload.copyOfRange(0, 16)
+                responderTcp = readU16(payload, 16)
+                responderVersion = payload[18].toInt() and 0xFF
+            }
+        }
+        if (headerSize == 0) return
+
+        if (responderId != null) {
+            routing.add(KadContact(responderId, ip, sourcePort, responderTcp, responderVersion))
+        } else {
+            // layout senza ID del risponditore: glielo chiediamo con un HELLO
+            sendTo(buildHello(OP_HELLO_REQ), ip, sourcePort)
+        }
+
+        var added = 0
+        var offset = headerSize
+        for (i in 0 until count) {
+            if (offset + CONTACT_SIZE > payload.size) break
+            val contact = readContact(payload, offset) ?: break
+            offset += CONTACT_SIZE
+            if (routing.add(contact)) added++
+        }
+
+        if (added > 0) {
+            val hello = buildHello(OP_HELLO_REQ)
+            routing.randomContacts(5).forEach { send(hello, it) }
+        }
+    }
+
+    private fun handleHelloAnswer(payload: ByteArray, ip: String, sourcePort: Int) {
+        if (payload.size < 19) return
+        val id = payload.copyOfRange(0, 16)
+        val tcpPort = readU16(payload, 16)
+        val version = payload[18].toInt() and 0xFF
+        table?.add(KadContact(id, ip, sourcePort, tcpPort, version))
+    }
+
+    private fun handleNodesRes(payload: ByteArray, ip: String, sourcePort: Int) {
+        if (payload.size < 18) return
+        val count = payload[16].toInt() and 0xFF
+        var offset = 17
+        for (i in 0 until count) {
+            if (offset + CONTACT_SIZE > payload.size) break
+            val contact = readContact(payload, offset) ?: break
+            offset += CONTACT_SIZE
+            table?.add(contact)
+        }
+    }
+
+    private fun handleSearchRes(payload: ByteArray, ip: String) {
+        if (payload.size < 18) return
+        val key = payload.copyOfRange(0, 16)
+        val collector = collectors[key.toHex()] ?: return
+        val count = readU16(payload, 16)
+
+        var position = 18
+        for (i in 0 until count) {
+            if (position + 18 > payload.size) break
+            val answerHash = payload.copyOfRange(position, position + 16)
+            position += 16
+            val tagCount = readU16(payload, position)
+            position += 2
+
+            val tags = readTags(payload, position, tagCount) ?: break
+            position = tags.first
+
+            val values = tags.second
+            if (values.sourceIp != 0L && values.sourcePort != 0) {
+                val sourceIp = ipFromLong(values.sourceIp)
+                collector.sources["$sourceIp:${values.sourcePort}"] = KadSourceHit(sourceIp, values.sourcePort)
+            }
+
+            val size = if (values.sizeHigh > 0) (values.sizeHigh shl 32) or values.sizeLow else values.sizeLow
+            if (values.fileName.isNotBlank() && size > 0) {
+                val hashHex = answerHash.toHex()
+                collector.files[hashHex] = KadFileHit(
+                    hashHex = hashHex,
+                    fileName = values.fileName,
+                    sizeBytes = size,
+                    sources = if (values.sources > 0) values.sources else 1,
+                    completeSources = values.completeSources
+                )
+            }
+        }
+
+        collector.answeredBy.add(ip)
+    }
+
+    private class TagValues {
+        var fileName: String = ""
+        var sizeLow: Long = 0
+        var sizeHigh: Long = 0
+        var sources: Int = 0
+        var completeSources: Int = 0
+        var sourceIp: Long = 0
+        var sourcePort: Int = 0
+        var sourceUdpPort: Int = 0
+    }
+
+    /** Ritorna (nuova posizione, valori) oppure null se il tag set e' illeggibile. */
+    private fun readTags(payload: ByteArray, start: Int, tagCount: Int): Pair<Int, TagValues>? {
+        var position = start
+        val values = TagValues()
+
+        for (t in 0 until tagCount) {
+            if (position >= payload.size) return null
+
+            var type = payload[position].toInt() and 0xFF
+            position++
+            val shortName = (type and 0x80) != 0
+            type = type and 0x7F
+
+            val tagId: Int
+            if (shortName) {
+                if (position >= payload.size) return null
+                tagId = payload[position].toInt() and 0xFF
+                position++
+            } else {
+                if (position + 2 > payload.size) return null
+                val nameLength = readU16(payload, position)
+                position += 2
+                if (nameLength == 1) {
+                    if (position >= payload.size) return null
+                    tagId = payload[position].toInt() and 0xFF
+                    position++
+                } else {
+                    if (position + nameLength > payload.size) return null
+                    position += nameLength
+                    continue // tag con nome esteso: non ci serve
+                }
+            }
+
+            when (type) {
+                0x01 -> { // hash
+                    if (position + 16 > payload.size) return null
+                    position += 16
+                }
+                0x02 -> { // stringa
+                    if (position + 2 > payload.size) return null
+                    val length = readU16(payload, position)
+                    position += 2
+                    if (position + length > payload.size) return null
+                    if (tagId == TAG_FILENAME) {
+                        values.fileName = String(payload, position, length, Charsets.UTF_8)
+                    }
+                    position += length
+                }
+                0x03 -> { // uint32
+                    if (position + 4 > payload.size) return null
+                    val value = readU32(payload, position)
+                    position += 4
+                    when (tagId) {
+                        TAG_FILESIZE -> values.sizeLow = value
+                        TAG_FILESIZE_HI -> values.sizeHigh = value
+                        TAG_SOURCES -> values.sources = value.toInt()
+                        TAG_COMPLETE_SOURCES -> values.completeSources = value.toInt()
+                        TAG_SOURCE_IP -> values.sourceIp = value
+                    }
+                }
+                0x04 -> { // float
+                    if (position + 4 > payload.size) return null
+                    position += 4
+                }
+                0x05 -> { // bool
+                    if (position + 1 > payload.size) return null
+                    position += 1
+                }
+                0x06 -> { // bool array
+                    if (position + 2 > payload.size) return null
+                    val length = readU16(payload, position)
+                    position += 2 + length
+                }
+                0x07 -> { // blob
+                    if (position + 2 > payload.size) return null
+                    val length = readU16(payload, position)
+                    position += 2 + length
+                }
+                0x08 -> { // uint16
+                    if (position + 2 > payload.size) return null
+                    val value = readU16(payload, position)
+                    position += 2
+                    when (tagId) {
+                        TAG_SOURCE_PORT -> values.sourcePort = value
+                        TAG_SOURCE_UPORT -> values.sourceUdpPort = value
+                        TAG_FILESIZE -> values.sizeLow = value.toLong()
+                        TAG_SOURCES -> values.sources = value
+                    }
+                }
+                0x09 -> { // uint8
+                    if (position + 1 > payload.size) return null
+                    if (tagId == TAG_SOURCES) values.sources = payload[position].toInt() and 0xFF
+                    position += 1
+                }
+                0x0B -> { // uint64
+                    if (position + 8 > payload.size) return null
+                    val low = readU32(payload, position)
+                    val high = readU32(payload, position + 4)
+                    position += 8
+                    if (tagId == TAG_FILESIZE) {
+                        values.sizeLow = low
+                        values.sizeHigh = high
+                    }
+                }
+                in 0x11..0x20 -> { // stringa corta 1..16
+                    val length = type - 0x10
+                    if (position + length > payload.size) return null
+                    if (tagId == TAG_FILENAME) {
+                        values.fileName = String(payload, position, length, Charsets.UTF_8)
+                    }
+                    position += length
+                }
+                else -> return null
+            }
+        }
+
+        return position to values
+    }
+
+    // ------------------------------------------------------------------ manutenzione
+
+    private suspend fun maintenanceLoop(myGeneration: Int) {
+        var tick = 0
+        while (running && generation == myGeneration) {
+            delay(30_000)
+            tick++
+
+            val routing = table ?: continue
+            val contacts = routing.allContacts()
+            if (contacts.isEmpty()) continue
+
+            // keep-alive: HELLO a 3 contatti scelti a caso
+            val hello = buildHello(OP_HELLO_REQ)
+            routing.randomContacts(3).forEach { send(hello, it) }
+
+            // ogni 5 minuti: nuovo bootstrap per riempire la tabella
+            if (tick % 10 == 0) {
+                val request = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
+                routing.randomContacts(10).forEach { send(request, it) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ pacchetti
+
+    private fun buildPacket(opcode: Int, payload: ByteArray): ByteArray {
+        val out = ByteArray(2 + payload.size)
+        out[0] = PROTOCOL.toByte()
+        out[1] = opcode.toByte()
+        payload.copyInto(out, 2)
+        return out
+    }
+
+    private fun buildHello(opcode: Int): ByteArray {
+        val payload = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(localId)
+            putShort(LOCAL_TCP_PORT.toShort())
+            put(KAD_VERSION.toByte())
+            put(0.toByte()) // nessun tag
+        }.array()
+        return buildPacket(opcode, payload)
+    }
+
+    private fun readContact(payload: ByteArray, offset: Int): KadContact? {
+        if (offset + CONTACT_SIZE > payload.size) return null
+        val id = payload.copyOfRange(offset, offset + 16)
+        val ip = ipString(payload, offset + 16)
+        val udpPort = readU16(payload, offset + 20)
+        val tcpPort = readU16(payload, offset + 22)
+        val version = payload[offset + 24].toInt() and 0xFF
+        if (udpPort <= 0 || ip == "0.0.0.0") return null
+        return KadContact(id, ip, udpPort, tcpPort, version)
+    }
+
+    private fun send(packet: ByteArray, contact: KadContact) {
+        sendTo(packet, contact.ip, contact.udpPort)
+    }
+
+    private fun sendTo(packet: ByteArray, ip: String, port: Int) {
+        val sock = socket ?: return
+        try {
+            val address = InetAddress.getByName(ip)
+            sock.send(DatagramPacket(packet, packet.size, address, port))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun inflate(data: ByteArray, offset: Int, length: Int): ByteArray? {
+        return try {
+            InflaterInputStream(ByteArrayInputStream(data, offset, length)).use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------ util
+
+    private fun loadOrCreateId(): ByteArray {
+        val file = File(configDir, "kad_id.bin")
+        try {
+            if (file.exists() && file.length() == 16L) {
+                val existing = file.readBytes()
+                if (existing.size == 16) return existing
+            }
+        } catch (_: Exception) {
+        }
+
+        val fresh = ByteArray(16)
+        SecureRandom().nextBytes(fresh)
+        try {
+            configDir.mkdirs()
+            file.writeBytes(fresh)
+        } catch (_: Exception) {
+        }
+        return fresh
+    }
+
+    private fun readU16(bytes: ByteArray, offset: Int): Int {
+        if (offset + 2 > bytes.size) return 0
+        return (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun readU32(bytes: ByteArray, offset: Int): Long {
+        if (offset + 4 > bytes.size) return 0
+        return (bytes[offset].toLong() and 0xFF) or
+            ((bytes[offset + 1].toLong() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFF) shl 24)
+    }
+
+    private fun readIntLe(bytes: ByteArray, offset: Int): Int = readU32(bytes, offset).toInt()
+
+    private fun ipString(bytes: ByteArray, offset: Int): String {
+        if (offset + 4 > bytes.size) return "0.0.0.0"
+        return "${bytes[offset].toInt() and 0xFF}." +
+            "${bytes[offset + 1].toInt() and 0xFF}." +
+            "${bytes[offset + 2].toInt() and 0xFF}." +
+            "${bytes[offset + 3].toInt() and 0xFF}"
+    }
+
+    private fun ipFromLong(value: Long): String =
+        "${value and 0xFF}.${(value ushr 8) and 0xFF}.${(value ushr 16) and 0xFF}.${(value ushr 24) and 0xFF}"
+}
+
+internal fun ByteArray.toHex(): String {
+    val out = StringBuilder(size * 2)
+    for (byte in this) {
+        val value = byte.toInt() and 0xFF
+        if (value < 0x10) out.append('0')
+        out.append(value.toString(16))
+    }
+    return out.toString().uppercase()
+}
