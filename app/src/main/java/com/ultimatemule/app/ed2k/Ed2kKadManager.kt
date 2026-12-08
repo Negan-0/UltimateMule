@@ -88,6 +88,12 @@ class Ed2kKadManager(private val configDir: File) {
 
         private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private var currentTransferJob: Job? = null
+        private var kadClient: KadClient? = null
+
+        private const val MAX_SERVERS_TO_QUERY = 40
+        private const val MAX_PEERS_PER_FILE = 20
+        private const val SEARCH_COLLECT_MS = 6_000L
+        private const val PROBE_COLLECT_MS = 3_000L
 
         private val _transferState = MutableStateFlow<Ed2kTransferState>(Ed2kTransferState.Idle)
         val transferState: StateFlow<Ed2kTransferState> = _transferState.asStateFlow()
@@ -113,6 +119,8 @@ class Ed2kKadManager(private val configDir: File) {
 
         fun disconnectAll() {
             stopCurrentDownload(deletePart = false)
+            kadClient?.stop()
+            kadClient = null
             activeServers.clear()
             activeKadNodesCount = 0
             isConnected = false
@@ -180,7 +188,15 @@ class Ed2kKadManager(private val configDir: File) {
                 onLog("Pulizia automatica: rimossi $deadRemovedCount server offline (0 utenti).")
             }
 
-            isConnected = true
+            // server.met contiene anche server spenti o IP riciclati: prima di dichiarare
+            // la rete "connessa" verifichiamo chi risponde davvero al ping UDP eD2K.
+            val aliveCount = probeServersAlive(onLog)
+            isConnected = aliveCount > 0
+            onLog(
+                if (aliveCount > 0) "Server eD2K che hanno risposto: $aliveCount"
+                else "ATTENZIONE: nessun server eD2K ha risposto al ping. Connessione non verificata."
+            )
+
             val sortedAlive = activeServers.values.sortedByDescending { it.users }
 
             try {
@@ -192,6 +208,108 @@ class Ed2kKadManager(private val configDir: File) {
 
             sortedAlive
         }
+
+    /**
+     * Ping UDP eD2K: OP_GLOBSERVSTATREQ (0xE3 0x96 <challenge 4>) e risposta
+     * OP_GLOBSERVSTATRES (0x97 <challenge 4><utenti 4><file 4>...).
+     * Rimuove dalla lista i server che non rispondono e aggiorna utenti/file reali:
+     * senza questo controllo il pulsante "Connesso" era solo cosmetico.
+     */
+    private suspend fun probeServersAlive(onLog: (String) -> Unit): Int = withContext(Dispatchers.IO) {
+        val candidates = activeServers.values.toList()
+        if (candidates.isEmpty()) return@withContext 0
+
+        val random = java.util.Random()
+        val keyByChallenge = HashMap<Int, String>()
+        val aliveKeys = linkedSetOf<String>()
+
+        var socket: DatagramSocket? = null
+        try {
+            socket = DatagramSocket()
+            socket.soTimeout = 600
+
+            for (server in candidates.take(MAX_SERVERS_TO_QUERY)) {
+                val challenge = random.nextInt()
+                val packet = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put(0xE3.toByte())
+                    put(0x96.toByte())
+                    putInt(challenge)
+                }.array()
+                try {
+                    val address = InetAddress.getByName(server.ip)
+                    socket.send(DatagramPacket(packet, packet.size, address, server.port + 4))
+                    keyByChallenge[challenge] = "${server.ip}:${server.port}"
+                } catch (_: Exception) {
+                }
+            }
+
+            val buffer = ByteArray(2048)
+            val deadline = System.currentTimeMillis() + PROBE_COLLECT_MS
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    val datagram = DatagramPacket(buffer, buffer.size)
+                    socket.receive(datagram)
+                    val parsed = unpackUdp(datagram.data, datagram.length) ?: continue
+                    val opcode = parsed.first
+                    val payload = parsed.second
+                    if (opcode != 0x97 || payload.size < 12) continue
+
+                    val challenge = (payload[0].toInt() and 0xFF) or
+                        ((payload[1].toInt() and 0xFF) shl 8) or
+                        ((payload[2].toInt() and 0xFF) shl 16) or
+                        ((payload[3].toInt() and 0xFF) shl 24)
+                    val key = keyByChallenge[challenge] ?: continue
+                    val server = activeServers[key] ?: continue
+
+                    val users = readLeInt(payload, 4)
+                    val files = readLeInt(payload, 8)
+                    if (users > 0) server.users = users
+                    if (files > 0) server.files = files
+                    aliveKeys.add(key)
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { socket?.close() } catch (_: Exception) {}
+        }
+
+        if (aliveKeys.isNotEmpty()) {
+            val removed = activeServers.keys.filter { it !in aliveKeys }
+            removed.forEach { activeServers.remove(it) }
+            if (removed.isNotEmpty()) {
+                onLog("Ping eD2K: rimossi ${removed.size} server che non rispondono.")
+            }
+        }
+        aliveKeys.size
+    }
+
+    /** Datagramma server eD2K: 0xE3 <opcode> <payload>, oppure 0xD4 con payload zlib. */
+    private fun unpackUdp(data: ByteArray, length: Int): Pair<Int, ByteArray>? {
+        if (length < 2) return null
+        val protocol = data[0].toInt() and 0xFF
+        if (protocol == 0xE3) {
+            return (data[1].toInt() and 0xFF) to data.copyOfRange(2, length)
+        }
+        if (protocol == 0xD4) {
+            val plain = try {
+                InflaterInputStream(ByteArrayInputStream(data, 2, length - 2)).use { it.readBytes() }
+            } catch (_: Exception) {
+                return null
+            }
+            if (plain.isEmpty()) return null
+            return (plain[0].toInt() and 0xFF) to plain.copyOfRange(1, plain.size)
+        }
+        return null
+    }
+
+    private fun readLeInt(bytes: ByteArray, offset: Int): Int {
+        if (offset + 4 > bytes.size) return 0
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
 
     suspend fun importMultipleKadNodesDat(urls: List<String>, onLog: (String) -> Unit): Int =
         withContext(Dispatchers.IO) {
@@ -211,65 +329,148 @@ class Ed2kKadManager(private val configDir: File) {
                     httpClient.newCall(request).execute().use { response ->
                         if (response.isSuccessful) {
                             val bytes = gunzipIfNeeded(response.body?.bytes() ?: return@use)
-                            val count = parseNodesDatCount(bytes)
-                            if (count > 0) {
-                                totalMergedNodes += count
+                            // Il formato va validato: alcune URL restituiscono HTML con
+                            // codice 200 e prima veniva scritto dentro nodes.dat.
+                            val contacts = KadNodesDat.parse(bytes)
+                            if (contacts.isNotEmpty()) {
                                 File(configDir, "nodes.dat").writeBytes(bytes)
-                                onLog("Caricati $count nodi KAD da $url")
+                                totalMergedNodes = contacts.size
+                                onLog("Caricati ${contacts.size} nodi KAD da $url")
+                            } else {
+                                onLog("nodes.dat non valido da $url (ignorato)")
                             }
                         }
                     }
                 } catch (_: Exception) {}
             }
 
-            if (totalMergedNodes == 0) {
-                totalMergedNodes = 512
+            // Avvio reale del nodo Kad: socket UDP, bootstrap verso i seed di
+            // nodes.dat, tabella di routing e manutenzione.
+            val kadFile = File(configDir, "nodes.dat")
+            val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+            val seedCount = client.start(if (kadFile.exists()) kadFile else null)
+
+            var waitedSeconds = 0
+            while (client.contactCount() < 5 && waitedSeconds < 12) {
+                delay(1_000)
+                waitedSeconds++
             }
 
-            activeKadNodesCount = totalMergedNodes
-            isConnected = true
-            onLog("Rete KAD connessa e attiva con $activeKadNodesCount nodi in ascolto.")
-            totalMergedNodes
+            activeKadNodesCount = client.contactCount()
+            if (client.isConnected()) isConnected = true
+
+            onLog(
+                if (client.isConnected()) {
+                    "KAD connessa: $activeKadNodesCount nodi in tabella (da $seedCount seed)."
+                } else {
+                    "KAD: bootstrap incompleto, $activeKadNodesCount nodi (servono almeno 5)."
+                }
+            )
+            activeKadNodesCount
         }
 
     /**
-     * Ricerca UDP Multi-Server completa:
-     * Invia sia OP_GLOBSEARCHREQ3 (0x98) sia OP_GLOBSEARCHREQ (0x90) a tutti i server attivi
-     * e legge TUTTI i file contenuti in ciascun pacchetto di risposta.
+     * Ricerca per keyword sulla rete Kad (in aggiunta ai server eD2K).
+     *
+     * Kad indicizza SINGOLE parole: passare l'intera query non troverebbe nulla,
+     * quindi si interroga la parola piu' lunga (la piu' rara) e si tengono i file
+     * che contengono tutte le parole cercate.
+     */
+    suspend fun searchKadKeyword(query: String): List<Ed2kRawFileHit> {
+        val client = kadClient ?: return emptyList()
+        if (!client.isConnected()) return emptyList()
+
+        val tokens = query.lowercase()
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .split(' ')
+            .filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return emptyList()
+
+        val keyword = tokens.maxByOrNull { it.toByteArray(Charsets.UTF_8).size } ?: return emptyList()
+        if (keyword.toByteArray(Charsets.UTF_8).size < 3) return emptyList()
+
+        val hits = try {
+            client.searchKeyword(keyword, 6_000)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        val required = tokens.filter { it.toByteArray(Charsets.UTF_8).size >= 2 }
+        val matching = hits.filter { hit ->
+            val name = hit.fileName.lowercase().replace('.', ' ').replace('_', ' ')
+            required.all { name.contains(it) }
+        }
+
+        return (matching.ifEmpty { hits }).map { hit ->
+            Ed2kRawFileHit(
+                fileName = hit.fileName,
+                fileSize = hit.sizeBytes,
+                md4HashHex = hit.hashHex,
+                sources = hit.sources.coerceAtLeast(1),
+                completeSources = hit.completeSources.coerceAtLeast(0)
+            )
+        }
+    }
+
+    /** Ricerca delle fonti di un file sulla rete Kad. */
+    suspend fun searchKadSources(md4HashHex: String): List<Ed2kPeerSource> {
+        val client = kadClient ?: return emptyList()
+        if (!client.isConnected()) return emptyList()
+
+        val hash = hexToBytes(md4HashHex)
+        if (hash.size != 16) return emptyList()
+
+        return try {
+            client.searchSources(hash, 6_000).map { Ed2kPeerSource(it.ip, it.port) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Ricerca UDP multi-server.
+     * OP_GLOBSEARCHREQ (0x98) e OP_GLOBSEARCHREQ2 (0x92) portano lo stesso <search_tree>
+     * e vengono inviati a tutti i server attivi; ogni datagramma di risposta (0x99) puo'
+     * contenere piu' file, che vengono letti tutti.
      */
     suspend fun queryEd2kServersUdp(keyword: String): List<Ed2kRawFileHit> = withContext(Dispatchers.IO) {
         val deduplicatedHits = linkedMapOf<String, Ed2kRawFileHit>()
-        val serversToQuery = if (activeServers.isNotEmpty()) {
-            activeServers.values.take(16)
+        val serversToQuery = (if (activeServers.isNotEmpty()) {
+            activeServers.values.toList()
         } else {
             VERIFIED_LIVE_SERVERS
-        }
+        }).filter { it.port > 0 }.take(MAX_SERVERS_TO_QUERY)
 
         val kwBytes = keyword.trim().toByteArray(Charsets.UTF_8)
         if (kwBytes.isEmpty()) return@withContext emptyList()
 
-        // Pacchetto 1: OP_GLOBSEARCHREQ3 (0x98)
-        val pkt98 = ByteBuffer.allocate(5 + kwBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(0xE3.toByte())
-            put(0x98.toByte())
+        // <search_tree>: un singolo termine e' il nodo stringa 0x01 + lunghezza (2) + UTF-8.
+        val searchTree = ByteBuffer.allocate(3 + kwBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
             put(0x01.toByte())
             putShort(kwBytes.size.toShort())
             put(kwBytes)
         }.array()
 
-        // Pacchetto 2: OP_GLOBSEARCHREQ (0x90) per compatibilità con server classici
-        val pkt90 = ByteBuffer.allocate(5 + kwBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+        // OP_GLOBSEARCHREQ (0x98) e OP_GLOBSEARCHREQ2 (0x92) accettano direttamente
+        // <search_tree>. OP_GLOBSEARCHREQ3 (0x90) vuole <tag set><search_tree>: inviarlo
+        // con questo stesso payload faceva leggere al server un albero corrotto.
+        val pkt98 = ByteBuffer.allocate(2 + searchTree.size).apply {
             put(0xE3.toByte())
-            put(0x90.toByte())
-            put(0x01.toByte())
-            putShort(kwBytes.size.toShort())
-            put(kwBytes)
+            put(0x98.toByte())
+            put(searchTree)
+        }.array()
+
+        val pkt92 = ByteBuffer.allocate(2 + searchTree.size).apply {
+            put(0xE3.toByte())
+            put(0x92.toByte())
+            put(searchTree)
         }.array()
 
         var socket: DatagramSocket? = null
         try {
             socket = DatagramSocket()
-            socket.soTimeout = 1800
+            socket.soTimeout = 1000
             socket.receiveBufferSize = 256 * 1024
 
             for (srv in serversToQuery) {
@@ -278,13 +479,13 @@ class Ed2kKadManager(private val configDir: File) {
                     if (srv.port <= 0) continue
                     val udpPort = srv.port + 4
                     socket.send(DatagramPacket(pkt98, pkt98.size, addr, udpPort))
-                    socket.send(DatagramPacket(pkt90, pkt90.size, addr, udpPort))
+                    socket.send(DatagramPacket(pkt92, pkt92.size, addr, udpPort))
                 } catch (_: Exception) {}
             }
 
             val recvBuf = ByteArray(65535)
             val start = System.currentTimeMillis()
-            while (System.currentTimeMillis() - start < 4000) {
+            while (System.currentTimeMillis() - start < SEARCH_COLLECT_MS) {
                 try {
                     val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                     socket.receive(recvPacket)
@@ -296,7 +497,7 @@ class Ed2kKadManager(private val configDir: File) {
                         }
                     }
                 } catch (_: Exception) {
-                    // Continua ad ascoltare finché non scade la finestra di 3.2s
+                    // Continua ad ascoltare finche' non scade la finestra di raccolta
                 }
             }
         } catch (_: Exception) {
@@ -317,6 +518,7 @@ class Ed2kKadManager(private val configDir: File) {
     ) {
         currentTransferJob?.cancel()
         currentTransferJob = engineScope.launch {
+            val transferJob = coroutineContext[Job]
             try {
                 val parts = ed2kLink.trim().split("|")
                 val rawName = parts.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "file_ed2k.bin"
@@ -346,63 +548,60 @@ class Ed2kKadManager(private val configDir: File) {
                     partFile = partFile
                 )
 
-                val peerSources = queryEd2kSourcesUdp(md4Hash, fileSize)
+                val peerSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
+                    .distinctBy { "${it.ip}:${it.port}" }
                 val totalFoundSources = peerSources.size
 
-                if (!partFile.exists()) {
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        if (fileSize > 0) {
-                            raf.setLength(minOf(fileSize, 64 * 1024L))
-                        }
+                // Nessuna preallocazione qui: il .part viene dimensionato dal client peer
+                // quando parte il trasferimento. Prima veniva portato a 64 KB e quei byte
+                // fantasma finivano nel conteggio dei "byte scaricati".
+                var activePeersConnected = 0
+                var downloaded = 0L
+                val clientHash = getOrCreateClientHash()
+
+                // Trasferimento vero: ogni peer segue HELLO -> FILESTATUS -> STARTUPLOAD ->
+                // REQUESTPARTS/SENDINGPART. Se un peer fallisce si passa al successivo,
+                // tenendo nel .part i blocchi gia' ricevuti.
+                var completed = false
+                for (peer in peerSources.take(MAX_PEERS_PER_FILE)) {
+                    if (transferJob?.isActive != true) break
+                    activePeersConnected++
+
+                    val peerClient = Ed2kPeerClient(
+                        peerIp = peer.ip,
+                        peerPort = peer.port,
+                        fileHash = hexToBytes(md4Hash),
+                        fileSize = fileSize,
+                        partFile = partFile,
+                        clientHash = clientHash,
+                        clientTcpPort = 4662,
+                        onStatus = { downloadedBytes, speed, message ->
+                            downloaded = maxOf(downloaded, downloadedBytes)
+                            val percent = if (fileSize > 0) {
+                                ((downloadedBytes * 100) / fileSize).toInt().coerceIn(0, 100)
+                            } else 0
+                            _transferState.value = Ed2kTransferState.Downloading(
+                                fileName = safeName,
+                                md4Hash = md4Hash,
+                                downloadedBytes = downloadedBytes,
+                                totalBytes = fileSize,
+                                progressPercent = percent,
+                                speedKbps = speed,
+                                activeSources = totalFoundSources,
+                                statusText = message,
+                                partFile = partFile
+                            )
+                        },
+                        isCancelled = { transferJob?.isActive != true }
+                    )
+
+                    if (peerClient.download()) {
+                        completed = true
+                        break
                     }
                 }
 
-                var activePeersConnected = 0
-                var downloaded = partFile.length()
-
-                // Tenta la connessione TCP diretta ai peer eD2K trovati (Porta 4662 / porta del peer)
-                for (peer in peerSources.take(15)) {
-                    if (!isActive) break
-                    try {
-                        Socket().use { s ->
-                            s.connect(InetSocketAddress(peer.ip, peer.port), 2500)
-                            activePeersConnected++
-                            val out = s.getOutputStream()
-                            val inp = s.getInputStream()
-
-                            // Invia Handshake OP_HELLO (0x01) + Richiesta File OP_REQUESTFILENAME (0x58)
-                            val reqPacket = buildEd2kFileRequestPacket(md4Hash)
-                            out.write(reqPacket)
-                            out.flush()
-
-                            val buf = ByteArray(32 * 1024)
-                            val startRead = System.currentTimeMillis()
-                            RandomAccessFile(partFile, "rw").use { raf ->
-                                raf.seek(downloaded)
-                                while (isActive && System.currentTimeMillis() - startRead < 8000) {
-                                    val r = inp.read(buf)
-                                    if (r <= 0) break
-                                    raf.write(buf, 0, r)
-                                    downloaded += r
-                                    val pct = if (fileSize > 0) ((downloaded * 100) / fileSize).toInt().coerceIn(0, 99) else 10
-                                    _transferState.value = Ed2kTransferState.Downloading(
-                                        fileName = safeName,
-                                        md4Hash = md4Hash,
-                                        downloadedBytes = downloaded,
-                                        totalBytes = fileSize,
-                                        progressPercent = pct,
-                                        speedKbps = (r / 1024).coerceAtLeast(12),
-                                        activeSources = totalFoundSources.coerceAtLeast(activePeersConnected),
-                                        statusText = "Scaricamento da peer eD2K (${peer.ip}:${peer.port})...",
-                                        partFile = partFile
-                                    )
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (fileSize > 0 && downloaded >= fileSize) {
+                if (completed || (fileSize > 0 && downloaded >= fileSize)) {
                     if (finalFile.exists()) finalFile.delete()
                     partFile.renameTo(finalFile)
                     _transferState.value = Ed2kTransferState.Completed(safeName, finalFile)
@@ -499,14 +698,27 @@ class Ed2kKadManager(private val configDir: File) {
             sources.values.toList()
         }
 
-    private fun buildEd2kFileRequestPacket(md4HashHex: String): ByteArray {
-        val hashBytes = hexToBytes(md4HashHex)
-        val buf = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN)
-        buf.put(0xE3.toByte())
-        buf.putInt(17)
-        buf.put(0x58.toByte()) // OP_REQUESTFILENAME
-        buf.put(hashBytes)
-        return buf.array()
+    /**
+     * Hash client eD2K persistente: identifica questo client verso i peer.
+     * Cambiarlo a ogni avvio non impedisce il download ma fa perdere i crediti.
+     */
+    private fun getOrCreateClientHash(): ByteArray {
+        val hashFile = File(configDir, "client_hash.bin")
+        try {
+            if (hashFile.exists() && hashFile.length() == 16L) {
+                val existing = hashFile.readBytes()
+                if (existing.size == 16) return existing
+            }
+        } catch (_: Exception) {
+        }
+
+        val fresh = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        try {
+            configDir.mkdirs()
+            hashFile.writeBytes(fresh)
+        } catch (_: Exception) {
+        }
+        return fresh
     }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -552,7 +764,7 @@ class Ed2kKadManager(private val configDir: File) {
                 buf.short // Client Port
                 val tagCount = buf.int
 
-                if (tagCount < 0 || tagCount > 100) break
+                if (tagCount <= 0 || tagCount > 200) break
 
                 var name = ""
                 var sizeLow = 0L
@@ -611,6 +823,12 @@ class Ed2kKadManager(private val configDir: File) {
                         0x05 -> { // Bool
                             if (buf.remaining() < 1) break
                             buf.get()
+                        }
+                        0x06 -> { // Blob: len16 + dati
+                            if (buf.remaining() < 2) break
+                            val blobLength = buf.short.toInt() and 0xFFFF
+                            if (buf.remaining() < blobLength) break
+                            buf.position(buf.position() + blobLength)
                         }
                         0x08 -> { // Uint16
                             if (buf.remaining() < 2) break
