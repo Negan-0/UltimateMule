@@ -406,6 +406,9 @@ class KadClient(
     /** Ricerche di nodi in corso, per chiave (target in esadecimale). */
     private val lookups = ConcurrentHashMap<String, Lookup>()
 
+    /** Pacchetti ricevuti per opcode: dice cosa risponde davvero la rete. */
+    private val rxCounts = ConcurrentHashMap<Int, Int>()
+
     /** Cosa chiedere ai nodi di un salto: solo nodi, oppure anche una ricerca. */
     private enum class LookupKind { NODES, KEYWORD, SOURCE }
 
@@ -628,6 +631,8 @@ class KadClient(
             return
         }
 
+        rxCounts.merge(opcode, 1, Int::plus)
+
         when (opcode) {
             OP_BOOTSTRAP_RES -> handleBootstrapRes(payload, ip, sourcePort)
             OP_HELLO_RES -> handleHelloAnswer(payload, ip, sourcePort)
@@ -756,7 +761,6 @@ class KadClient(
         val now = System.currentTimeMillis()
         var requests = 0
         var bucketsTouched = 0
-        var emptyBuckets = 0
 
         // i bucket aggiornati meno di recente hanno la precedenza
         val order = (0 until 128).sortedBy { bucketRefreshedAt[it] }
@@ -766,15 +770,20 @@ class KadClient(
             val last = bucketRefreshedAt[index]
             if (last != 0L && now - last < BUCKET_REFRESH_INTERVAL_MS) continue
 
-            val target = routing.randomIdInBucket(index, refreshRandom) ?: continue
-
-            // Bucket vuoto: non c'e' nessuno al suo interno da interrogare, quindi
-            // la richiesta va ai nodi piu' vicini al target in tutta la tabella.
-            // Saltarlo lascerebbe il bucket vuoto per sempre.
+            // Un bucket vuoto non si "rinfresca": e' vuoto perche' nessun contatto
+            // cade in quel prefisso. Prima si interrogavano comunque i 3 nodi piu'
+            // vicini al target, e siccome con 128 bucket quasi tutti sono vuoti
+            // partivano 12 richieste per ciclo sempre verso gli stessi nodi, che
+            // finivano per essere rimossi per timeout. La tabella cresce con
+            // randomLookup(), che interroga l'intero spazio degli ID.
             val inside = routing.bucketContacts(index)
-            val contacts = inside.ifEmpty { routing.closestTo(target, REQUESTS_PER_BUCKET) }.take(REQUESTS_PER_BUCKET)
-            if (contacts.isEmpty()) continue
-            if (inside.isEmpty()) emptyBuckets++
+            if (inside.isEmpty()) {
+                bucketRefreshedAt[index] = now
+                continue
+            }
+
+            val target = routing.randomIdInBucket(index, refreshRandom) ?: continue
+            val contacts = inside.take(REQUESTS_PER_BUCKET)
 
             contacts.forEach { contact ->
                 sendTracked(buildFindNodeRequest(target, contact.id), contact)
@@ -789,9 +798,54 @@ class KadClient(
         }
 
         if (requests > 0) {
-            val emptyNote = if (emptyBuckets > 0) ", $emptyBuckets vuoti" else ""
-            onLog("Kad: refresh di $bucketsTouched bucket$emptyNote, $requests richieste 0x21 inviate")
+            onLog("Kad: refresh di $bucketsTouched bucket, $requests richieste 0x21 inviate")
         }
+    }
+
+    /**
+     * Lookup su un ID completamente casuale (CRoutingZone::RandomLookup di eMule):
+     * e' il modo in cui la tabella scopre nodi nuovi, non il refresh dei bucket,
+     * che interroga solo chi conosciamo gia'.
+     */
+    private fun randomLookup(routing: KadRoutingTable) {
+        if (routing.size() == 0) return
+        val target = ByteArray(16).also { refreshRandom.nextBytes(it) }
+        val contacts = routing.closestTo(target, REQUESTS_PER_BUCKET)
+        if (contacts.isEmpty()) return
+        contacts.forEach { sendTracked(buildFindNodeRequest(target, it.id), it) }
+        registerLookup(target, contacts, LookupKind.NODES)
+        onLog("Kad: lookup su ID casuale, ${contacts.size} richieste 0x21")
+    }
+
+    /** Rilegge i seed da nodes.dat quando la tabella si e' svuotata. */
+    private fun reloadSeeds(routing: KadRoutingTable) {
+        val file = File(configDir, "nodes.dat")
+        if (!file.exists()) return
+        val seeds = try {
+            KadNodesDat.parse(file.readBytes())
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (seeds.isEmpty()) return
+
+        val added = seeds.take(300).count { routing.add(it) }
+        if (added == 0) return
+
+        onLog("Kad: tabella vuota, $added seed rialetti da nodes.dat (totale ${routing.size()})")
+        val bootstrap = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
+        routing.randomContacts(20).forEach { sendTracked(bootstrap, it) }
+    }
+
+    /** Riepilogo di cosa e' arrivato: senza sapere quali opcode rispondono non si diagnostica la rete. */
+    private fun logRxCounts() {
+        if (rxCounts.isEmpty()) {
+            onLog("Kad: nessun pacchetto ricevuto negli ultimi 30 s")
+            return
+        }
+        val text = rxCounts.entries.sortedByDescending { it.value }
+            .joinToString(", ") { "0x%02X x%d".format(it.key, it.value) }
+        rxCounts.clear()
+        onLog("Kad: pacchetti ricevuti (30 s): $text")
     }
 
     /** Contatto in rete: ID 16, IP 4, porta UDP 2, porta TCP 2, versione 1. */
@@ -1025,23 +1079,32 @@ class KadClient(
 
             val routing = table ?: continue
 
+            // 0. tabella svuotata: i seed di nodes.dat sono l'unica via di ripartenza
+            if (routing.size() == 0) reloadSeeds(routing)
+
             // 1. chi non ha risposto entro il timeout e' un fallimento; a 3 esce
             sweepTimeouts(routing)
 
             // 2. keep-alive: HELLO ai contatti che non si sentono da troppo tempo
             pingIdleContacts(routing)
 
-            // 3. refresh dei bucket piu' vecchi con KADEMLIA2_REQ
+            // 3. refresh dei bucket che hanno gia' contatti
             refreshBuckets(routing)
 
-            // 4. ricerche di nodi rimaste appese
+            // 4. lookup su un ID casuale: e' cosi' che la tabella trova nodi nuovi
+            if (tick % 5 == 0) randomLookup(routing)
+
+            // 5. ricerche di nodi rimaste appese
             expireLookups()
 
-            // 5. ogni 5 minuti: nuovo bootstrap per riempire la tabella
-            if (tick % 10 == 0) {
+            // 6. ogni 5 minuti: nuovo bootstrap
+            if (routing.size() > 0 && tick % 10 == 0) {
                 val request = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
                 routing.randomContacts(10).forEach { sendTracked(request, it) }
             }
+
+            // 7. cosa e' arrivato dalla rete negli ultimi 30 s
+            if (rxCounts.isNotEmpty() || tick % 10 == 0) logRxCounts()
         }
     }
 
@@ -1256,6 +1319,12 @@ class KadClient(
             "${bytes[offset + 3].toInt() and 0xFF}"
     }
 
+    /**
+     * TAG_SOURCE_IP e' un uint32 eD2K: serializzato little-endian come ogni altro
+     * intero del protocollo, quindi letto con readU32 il primo ottetto e' il byte
+     * meno significativo del valore. La stessa convenzione vale per gli IP dei
+     * contatti in nodes.dat e nelle risposte 0x29, che leggiamo gia' cosi'.
+     */
     private fun ipFromLong(value: Long): String =
         "${value and 0xFF}.${(value ushr 8) and 0xFF}.${(value ushr 16) and 0xFF}.${(value ushr 24) and 0xFF}"
 }
@@ -1269,5 +1338,3 @@ internal fun ByteArray.toHex(): String {
     }
     return out.toString().uppercase()
 }
-
-            
