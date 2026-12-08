@@ -154,7 +154,17 @@ object SearchScreenBuilder {
                 return@launch
             }
 
-            resultsContainer.addView(UiComponents.infoLabel(activity, "Trovati ${results.size} file disponibili:"))
+            val inCategory = if (catFilter == GlobalSearchEngine.FileCategory.ALL) {
+                results.size
+            } else {
+                results.count { it.category == catFilter }
+            }
+            val headerText = if (catFilter == GlobalSearchEngine.FileCategory.ALL) {
+                "Trovati ${results.size} file disponibili:"
+            } else {
+                "Trovati ${results.size} file ($inCategory nel formato scelto, gli altri restano in coda):"
+            }
+            resultsContainer.addView(UiComponents.infoLabel(activity, headerText))
 
             results.forEach { res ->
                 val card = LinearLayout(activity).apply {
