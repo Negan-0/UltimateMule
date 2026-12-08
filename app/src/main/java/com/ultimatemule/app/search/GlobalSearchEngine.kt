@@ -116,12 +116,11 @@ class GlobalSearchEngine(private val configDir: File) {
 
         val allResults = deduplicatedMap.values.toList()
 
-        val filtered = if (catFilter == FileCategory.ALL) {
-            allResults
-        } else {
-            val strictCat = allResults.filter { it.category == catFilter }
-            strictCat.ifEmpty { allResults }
-        }
+        // Il filtro formato non elimina piu' i risultati: li ordina soltanto.
+        // Prima un file con estensione non riconosciuta (o classificata male da
+        // extractExtension) spariva del tutto appena esisteva un solo video,
+        // ed era una delle cause dei "pochi riscontri".
+        val filtered = allResults
 
         // Token basati esclusivamente su ciò che hai digitato nella barra di ricerca
         val tokens = cleanQuery.lowercase()
@@ -133,6 +132,8 @@ class GlobalSearchEngine(private val configDir: File) {
         // Ordinamento pulito: priorità ai file che contengono le tue parole chiave nel titolo, ordinati per numero di fonti
         filtered.sortedWith(
             compareByDescending<SearchResult> { res ->
+                catFilter == FileCategory.ALL || res.category == catFilter
+            }.thenByDescending { res ->
                 val normalizedTitle = res.title.lowercase().replace('.', ' ').replace('_', ' ')
                 tokens.count { token -> normalizedTitle.contains(token) } * 10
             }.thenByDescending { it.sources }
@@ -437,13 +438,16 @@ class GlobalSearchEngine(private val configDir: File) {
     private suspend fun searchEd2kAndKadNativeOnly(variants: List<String>): List<SearchResult> = coroutineScope {
         val deduplicatedEd2k = linkedMapOf<String, SearchResult>()
         val ed2kManager = Ed2kKadManager(configDir)
-        val serverCount = maxOf(16, Ed2kKadManager.activeServers.size)
-        val kadNodes = maxOf(512, Ed2kKadManager.activeKadNodesCount)
+        val serverCount = Ed2kKadManager.activeServers.size
+        val kadNodes = Ed2kKadManager.activeKadNodesCount
 
-        // Interroga via UDP tutti i server eD2K su ciascuna variante della query
+        // Server eD2K (UDP) e rete Kad vengono interrogati insieme e uniti per hash;
+        // a parita' di file si tiene il risultato con piu' fonti.
         for (q in variants.take(2)) {
             val udpHits = ed2kManager.queryEd2kServersUdp(q)
-            for (hit in udpHits) {
+            val kadHits = ed2kManager.searchKadKeyword(q)
+            for (hit in (udpHits + kadHits).sortedByDescending { it.sources }) {
+                if (deduplicatedEd2k.containsKey(hit.md4HashHex)) continue
                 val ext = extractExtension(hit.fileName, 200)
                 val ed2kLink = "ed2k://|file|${hit.fileName}|${hit.fileSize}|${hit.md4HashHex}|/"
                 val pctComplete = ((hit.completeSources * 100) / hit.sources.coerceAtLeast(1)).coerceIn(10, 100)
