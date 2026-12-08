@@ -461,7 +461,7 @@ class Ed2kKadManager(private val configDir: File) {
         val matching = hits.filter { hit ->
             val name = hit.fileName.lowercase().replace('.', ' ').replace('_', ' ')
             required.all { name.contains(it) }
-        }
+       }
 
         return (matching.ifEmpty { hits }).map { hit ->
             Ed2kRawFileHit(
@@ -803,13 +803,16 @@ class Ed2kKadManager(private val configDir: File) {
                             val count = buf.get().toInt() and 0xFF
                             for (i in 0 until count) {
                                 if (buf.remaining() < 6) break
-                                val ipInt = buf.int
+                                val id = buf.int
                                 val port = buf.short.toInt() and 0xFFFF
-                                if (port <= 0) continue
-                                val ipStr = "${ipInt and 0xFF}.${(ipInt shr 8) and 0xFF}.${(ipInt shr 16) and 0xFF}.${(ipInt shr 24) and 0xFF}"
-                                if (port > 0 && ipInt != 0) {
-                                    sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
-                                }
+                                if (port <= 0 || id == 0) continue
+                                // Le fonti low-ID (< 16.777.216) hanno un ID casuale, non un IP:
+                                // convertirle produce indirizzi spazzatura (es. 252.x) e
+                                // "connessione rifiutata". Si tengono solo le high-ID,
+                                // che hanno IP pubblico diretto.
+                                if (id < 0x01000000) continue
+                                val ipStr = "${id and 0xFF}.${(id shr 8) and 0xFF}.${(id shr 16) and 0xFF}.${(id shr 24) and 0xFF}"
+                                sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
                             }
                         }
                     } catch (_: Exception) {}
@@ -1101,4 +1104,3 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 }
-       
