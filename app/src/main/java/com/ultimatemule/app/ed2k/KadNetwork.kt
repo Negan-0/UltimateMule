@@ -97,6 +97,38 @@ class KadRoutingTable(private val localId: ByteArray) {
 
     fun allContacts(): List<KadContact> = synchronized(lock) { buckets.flatMap { it.toList() } }
 
+    fun bucketContacts(index: Int): List<KadContact> =
+        if (index in 0 until 128) synchronized(lock) { buckets[index].toList() } else emptyList()
+
+    /**
+     * ID casuale che cade nello stesso bucket di `index`, cioe' con i bit prima di
+     * `index` uguali al nostro, il bit `index` invertito e i successivi casuali.
+     * Serve come target del refresh: e' quello che fa eMule in CRoutingZone::RandomLookup().
+     */
+    fun randomIdInBucket(index: Int, random: SecureRandom): ByteArray? {
+        if (index !in 0 until 128) return null
+
+        val byteIndex = index / 8
+        val bitIndex = index % 8
+        val out = localId.copyOf()
+        val noise = ByteArray(16).also { random.nextBytes(it) }
+
+        val upperMask = (0xFF shl (8 - bitIndex)) and 0xFF
+        val lowerMask = 0xFF ushr (bitIndex + 1)
+        val flippedBit = 0x80 shr bitIndex
+
+        // Il bit va INVERTITO (xor), non messo a 1: se il nostro bit era gia' 1
+        // un OR lascerebbe l'ID nel bucket precedente.
+        out[byteIndex] = (
+            (localId[byteIndex].toInt() and upperMask) or
+                ((localId[byteIndex].toInt() xor flippedBit) and flippedBit) or
+                (noise[byteIndex].toInt() and lowerMask)
+            ).toByte()
+
+        for (i in byteIndex + 1 until 16) out[i] = noise[i]
+        return out
+    }
+
     fun size(): Int = synchronized(lock) { buckets.sumOf { it.size } }
 
     fun markFailure(contact: KadContact) {
@@ -254,6 +286,7 @@ class KadClient(
         private const val OP_BOOTSTRAP_RES = 0x09
         private const val OP_HELLO_REQ = 0x11
         private const val OP_HELLO_RES = 0x19
+        private const val OP_REQ = 0x21
         private const val OP_RES = 0x29
         private const val OP_SEARCH_KEY_REQ = 0x33
         private const val OP_SEARCH_SOURCE_REQ = 0x34
@@ -266,6 +299,18 @@ class KadClient(
         private const val CONTACT_SIZE = 25
         private const val LOCAL_TCP_PORT = 4662
         private const val MIN_CONTACTS_CONNECTED = 5
+
+        /** Quanti contatti chiedere in una KADEMLIA2_REQ di tipo "nodo" (come eMule). */
+        private const val KADEMLIA_FIND_NODE = 11
+
+        /** Un bucket non aggiornato da 10 minuti viene rinfrescato. */
+        private const val BUCKET_REFRESH_INTERVAL_MS = 10 * 60 * 1000L
+
+        /** Bucket rinfrescati per ciclo di manutenzione (30 s): limita il traffico. */
+        private const val BUCKETS_PER_CYCLE = 4
+
+        /** Nodi a cui si chiede il refresh di un singolo bucket. */
+        private const val REQUESTS_PER_BUCKET = 3
 
         private const val TAG_FILENAME = 0x01
         private const val TAG_FILESIZE = 0x02
@@ -297,6 +342,12 @@ class KadClient(
 
     var localId: ByteArray = ByteArray(16)
         private set
+
+    /** Ultimo refresh inviato per ciascun bucket (epoch ms, 0 = mai). */
+    private val bucketRefreshedAt = LongArray(128)
+
+    /** Solo per i target casuali del refresh: non serve un PRNG crittografico qui. */
+    private val refreshRandom = SecureRandom()
 
     fun contactCount(): Int = table?.size() ?: 0
 
@@ -482,7 +533,8 @@ class KadClient(
             OP_BOOTSTRAP_RES -> handleBootstrapRes(payload, ip, sourcePort)
             OP_HELLO_RES -> handleHelloAnswer(payload, ip, sourcePort)
             OP_HELLO_REQ -> sendTo(buildHello(OP_HELLO_RES), ip, sourcePort)
-            OP_RES -> handleNodesRes(payload, ip, sourcePort)
+            OP_REQ -> handleFindNodeRequest(payload, ip, sourcePort)
+            OP_RES -> handleNodesRes(payload)
             OP_SEARCH_RES, OP_SEARCH_RES_OLD -> handleSearchRes(payload, ip)
             OP_PING -> sendTo(buildPacket(OP_PONG, ByteArray(0)), ip, sourcePort)
         }
@@ -540,6 +592,90 @@ class KadClient(
         }
     }
 
+    /**
+     * KADEMLIA2_REQ (0x21): <quanti contatti 1><target 16><ID destinatario 16>.
+     *
+     * eMule risponde solo se l'ID destinatario e' il proprio, quindi una richiesta
+     * indirizzata altrove va ignorata. Chi non risponde viene prima o poi tolto
+     * dalla tabella degli altri nodi, e la nostra tabella si svuota.
+     */
+    private fun handleFindNodeRequest(payload: ByteArray, ip: String, sourcePort: Int) {
+        val routing = table ?: return
+        if (payload.size < 33) return
+
+        val wanted = payload[0].toInt() and 0xFF
+        val target = payload.copyOfRange(1, 17)
+        val receiver = payload.copyOfRange(17, 33)
+        if (!receiver.contentEquals(localId)) return
+
+        val contacts = routing.closestTo(target, wanted.coerceIn(1, KADEMLIA_FIND_NODE))
+        if (contacts.isEmpty()) return
+
+        val out = ByteBuffer.allocate(17 + contacts.size * CONTACT_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        out.put(target)
+        out.put(contacts.size.toByte())
+        contacts.forEach { writeContact(out, it) }
+
+        sendTo(buildPacket(OP_RES, out.array()), ip, sourcePort)
+    }
+
+    /**
+     * KADEMLIA2_REQ per il refresh di un bucket: la richiesta e' indirizzata al
+     * singolo nodo, quindi il pacchetto va costruito per contatto (contiene il suo ID).
+     */
+    private fun buildFindNodeRequest(target: ByteArray, receiverId: ByteArray): ByteArray {
+        val payload = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(KADEMLIA_FIND_NODE.toByte())
+            put(target)
+            put(receiverId)
+        }.array()
+        return buildPacket(OP_REQ, payload)
+    }
+
+    /**
+     * Refresh dei bucket piu' vecchi: per ciascuno si chiede ai nodi che lo
+     * compongono i contatti piu' vicini a un ID casuale interno al bucket.
+     */
+    private fun refreshBuckets(routing: KadRoutingTable) {
+        val now = System.currentTimeMillis()
+        var sent = 0
+
+        // i bucket aggiornati meno di recente hanno la precedenza
+        val order = (0 until 128).sortedBy { bucketRefreshedAt[it] }
+
+        for (index in order) {
+            if (sent >= BUCKETS_PER_CYCLE) break
+            val last = bucketRefreshedAt[index]
+            if (last != 0L && now - last < BUCKET_REFRESH_INTERVAL_MS) continue
+
+            val contacts = routing.bucketContacts(index)
+            if (contacts.isEmpty()) continue
+
+            val target = routing.randomIdInBucket(index, refreshRandom) ?: continue
+            contacts.take(REQUESTS_PER_BUCKET).forEach { contact ->
+                send(buildFindNodeRequest(target, contact.id), contact)
+            }
+
+            bucketRefreshedAt[index] = now
+            sent++
+        }
+    }
+
+    /** Contatto in rete: ID 16, IP 4, porta UDP 2, porta TCP 2, versione 1. */
+    private fun writeContact(out: ByteBuffer, contact: KadContact) {
+        out.put(contact.id)
+        out.put(ipBytes(contact.ip))
+        out.putShort(contact.udpPort.toShort())
+        out.putShort(contact.tcpPort.toShort())
+        out.put(contact.version.toByte())
+    }
+
+    private fun ipBytes(ip: String): ByteArray {
+        val parts = ip.split(".")
+        if (parts.size != 4) return ByteArray(4)
+        return ByteArray(4) { i -> (parts[i].toIntOrNull() ?: 0).toByte() }
+    }
+
     private fun handleHelloAnswer(payload: ByteArray, ip: String, sourcePort: Int) {
         if (payload.size < 19) return
         val id = payload.copyOfRange(0, 16)
@@ -548,15 +684,26 @@ class KadClient(
         table?.add(KadContact(id, ip, sourcePort, tcpPort, version))
     }
 
-    private fun handleNodesRes(payload: ByteArray, ip: String, sourcePort: Int) {
-        if (payload.size < 18) return
+    private fun handleNodesRes(payload: ByteArray) {
+        val routing = table ?: return
+
+        // <target 16><count 1><contatti 25>*, come KADEMLIA_RES_DEPRECATED in opcodes.h.
+        if (payload.size < 17) return
         val count = payload[16].toInt() and 0xFF
         var offset = 17
+        val fresh = ArrayList<KadContact>(count)
+
         for (i in 0 until count) {
             if (offset + CONTACT_SIZE > payload.size) break
             val contact = readContact(payload, offset) ?: break
             offset += CONTACT_SIZE
-            table?.add(contact)
+            if (routing.add(contact)) fresh.add(contact)
+        }
+
+        // I nuovi nodi vanno salutati, altrimenti non ci mettono nella loro tabella.
+        if (fresh.isNotEmpty()) {
+            val hello = buildHello(OP_HELLO_REQ)
+            fresh.take(3).forEach { send(hello, it) }
         }
     }
 
@@ -744,6 +891,9 @@ class KadClient(
             // keep-alive: HELLO a 3 contatti scelti a caso
             val hello = buildHello(OP_HELLO_REQ)
             routing.randomContacts(3).forEach { send(hello, it) }
+
+            // refresh dei bucket piu' vecchi con KADEMLIA2_REQ
+            refreshBuckets(routing)
 
             // ogni 5 minuti: nuovo bootstrap per riempire la tabella
             if (tick % 10 == 0) {
