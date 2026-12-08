@@ -358,8 +358,14 @@ class KadClient(
         private const val IDLE_PING_MS = 15 * 60 * 1000L
         private const val MAX_PINGS_PER_CYCLE = 5
 
-        /** Limiti della ricerca di nodi per un target (0x21/0x29 a catena). */
-        private const val MAX_LOOKUP_REQUESTS = 9
+        /** Nodi interrogati al primo salto di una ricerca. */
+        private const val FIRST_HOP = 8
+
+        /** Primo salto piu' due successivi: poi la ricerca a catena si chiude. */
+        private const val MAX_LOOKUP_HOPS = 3
+
+        /** Tetto di sicurezza sul numero totale di 0x21 per ricerca. */
+        private const val MAX_LOOKUP_REQUESTS = 16
         private const val LOOKUP_TTL_MS = 20_000L
         private const val LOOKUP_NEXT_HOP = 3
 
@@ -400,10 +406,15 @@ class KadClient(
     /** Ricerche di nodi in corso, per chiave (target in esadecimale). */
     private val lookups = ConcurrentHashMap<String, Lookup>()
 
-    /** Stato di una ricerca di nodi a catena: chi ho gia' interrogato, quante richieste. */
-    private class Lookup(val target: ByteArray, val startedAt: Long) {
+    /** Cosa chiedere ai nodi di un salto: solo nodi, oppure anche una ricerca. */
+    private enum class LookupKind { NODES, KEYWORD, SOURCE }
+
+    /** Stato di una ricerca a catena: chi ho gia' interrogato, quante richieste. */
+    private class Lookup(val target: ByteArray, val kind: LookupKind, val startedAt: Long) {
         val queried = HashSet<String>()
         var requests = 0
+        var hops = 1
+        var activityAt: Long = startedAt
     }
 
     /** Ultimo refresh inviato per ciascun bucket (epoch ms, 0 = mai). */
@@ -494,20 +505,24 @@ class KadClient(
         collectors[mapKey] = collector
 
         try {
-            val nodes = table?.closestTo(key, 8) ?: return emptyList()
+            val nodes = table?.closestTo(key, FIRST_HOP) ?: return emptyList()
             if (nodes.isEmpty()) return emptyList()
 
-            val request = buildPacket(OP_SEARCH_KEY_REQ, ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
-                put(key)
-                putShort(0.toShort()) // start position, bit alto = espressione di ricerca assente
-            }.array())
+            // La ricerca non finisce su questi 8 nodi: si registra una ricerca di
+            // nodi sullo stesso target, cosi' ogni 0x29 porta al salto successivo.
+            registerLookup(key, nodes, LookupKind.KEYWORD)
 
-            for (node in nodes) send(request, node)
+            val request = buildSearchKeyRequest(key)
+            for (node in nodes) {
+                sendTracked(buildFindNodeRequest(key, node.id), node)
+                sendTracked(request, node)
+            }
 
-            waitForAnswers(collector, nodes.size, timeoutMs)
+            waitForAnswers(collector, nodes.size, timeoutMs, mapKey)
             return collector.files.values.toList()
         } finally {
             collectors.remove(mapKey)
+            lookups.remove(mapKey)
         }
     }
 
@@ -519,24 +534,31 @@ class KadClient(
         collectors[mapKey] = collector
 
         try {
-            val nodes = table?.closestTo(fileHash, 8) ?: return emptyList()
+            val nodes = table?.closestTo(fileHash, FIRST_HOP) ?: return emptyList()
             if (nodes.isEmpty()) return emptyList()
 
-            val request = buildPacket(OP_SEARCH_SOURCE_REQ, ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
-                put(fileHash)
-                putShort(0.toShort())
-            }.array())
+            registerLookup(fileHash, nodes, LookupKind.SOURCE)
 
-            for (node in nodes) send(request, node)
+            val request = buildSearchSourceRequest(fileHash)
+            for (node in nodes) {
+                sendTracked(buildFindNodeRequest(fileHash, node.id), node)
+                sendTracked(request, node)
+            }
 
-            waitForAnswers(collector, nodes.size, timeoutMs)
+            waitForAnswers(collector, nodes.size, timeoutMs, mapKey)
             return collector.sources.values.toList()
         } finally {
             collectors.remove(mapKey)
+            lookups.remove(mapKey)
         }
     }
 
-    private suspend fun waitForAnswers(collector: SearchCollector, expected: Int, timeoutMs: Long) {
+    private suspend fun waitForAnswers(
+        collector: SearchCollector,
+        expected: Int,
+        timeoutMs: Long,
+        lookupKey: String? = null
+    ) {
         val startedAt = System.currentTimeMillis()
         var lastSize = 0
         var lastChangeAt = startedAt
@@ -548,9 +570,16 @@ class KadClient(
                 lastSize = size
                 lastChangeAt = System.currentTimeMillis()
             }
-            if (collector.answeredBy.size >= expected) return
-            // nessuna nuova risposta da 2 secondi: inutile aspettare
-            if (collector.answeredBy.isNotEmpty() && System.currentTimeMillis() - lastChangeAt > 2_000) return
+
+            // finche' la ricerca a catena e' viva si aspetta: i salti successivi
+            // possono portare altri risultati
+            val walking = lookupKey != null && lookups.containsKey(lookupKey)
+            if (!walking && collector.answeredBy.size >= expected) return
+
+            val lookupActivity = if (lookupKey != null) lookups[lookupKey]?.activityAt ?: 0L else 0L
+            val lastActivity = maxOf(lastChangeAt, lookupActivity)
+            // nessuna attivita' da 2 secondi: inutile aspettare
+            if (collector.answeredBy.isNotEmpty() && System.currentTimeMillis() - lastActivity > 2_000) return
         }
     }
 
@@ -694,6 +723,22 @@ class KadClient(
      * KADEMLIA2_REQ per il refresh di un bucket: la richiesta e' indirizzata al
      * singolo nodo, quindi il pacchetto va costruito per contatto (contiene il suo ID).
      */
+    private fun buildSearchKeyRequest(keywordHash: ByteArray): ByteArray {
+        val payload = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(keywordHash)
+            putShort(0.toShort()) // start position, bit alto = espressione di ricerca assente
+        }.array()
+        return buildPacket(OP_SEARCH_KEY_REQ, payload)
+    }
+
+    private fun buildSearchSourceRequest(fileHash: ByteArray): ByteArray {
+        val payload = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(fileHash)
+            putShort(0.toShort())
+        }.array()
+        return buildPacket(OP_SEARCH_SOURCE_REQ, payload)
+    }
+
     private fun buildFindNodeRequest(target: ByteArray, receiverId: ByteArray): ByteArray {
         val payload = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
             put(KADEMLIA_FIND_NODE.toByte())
@@ -737,7 +782,7 @@ class KadClient(
             }
 
             // Da qui la ricerca prosegue: ogni 0x29 porta al salto successivo.
-            registerLookup(target, contacts)
+            registerLookup(target, contacts, LookupKind.NODES)
 
             bucketRefreshedAt[index] = now
             bucketsTouched++
@@ -1088,8 +1133,8 @@ class KadClient(
         idle.forEach { sendTracked(hello, it) }
     }
 
-    private fun registerLookup(target: ByteArray, firstHop: List<KadContact>) {
-        val lookup = Lookup(target, System.currentTimeMillis())
+    private fun registerLookup(target: ByteArray, firstHop: List<KadContact>, kind: LookupKind) {
+        val lookup = Lookup(target, kind, System.currentTimeMillis())
         firstHop.forEach { lookup.queried.add(it.id.toHex()) }
         lookup.requests = firstHop.size
         lookups[target.toHex()] = lookup
@@ -1105,7 +1150,7 @@ class KadClient(
         val lookup = lookups[key] ?: return
 
         val expired = System.currentTimeMillis() - lookup.startedAt > LOOKUP_TTL_MS
-        if (expired || lookup.requests >= MAX_LOOKUP_REQUESTS) {
+        if (expired || lookup.hops >= MAX_LOOKUP_HOPS || lookup.requests >= MAX_LOOKUP_REQUESTS) {
             lookups.remove(key)
             return
         }
@@ -1121,10 +1166,24 @@ class KadClient(
 
         next.forEach { contact ->
             sendTracked(buildFindNodeRequest(target, contact.id), contact)
+            // Per una ricerca il salto non basta: i nodi nuovi devono sapere cosa
+            // cercare, altrimenti la camminata non produce risultati.
+            when (lookup.kind) {
+                LookupKind.KEYWORD -> sendTracked(buildSearchKeyRequest(target), contact)
+                LookupKind.SOURCE -> sendTracked(buildSearchSourceRequest(target), contact)
+                LookupKind.NODES -> {}
+            }
             lookup.requests++
         }
 
-        onLog("Kad: ricerca nodi ${key.take(8)}..., salto a ${next.size} contatti (${lookup.requests} richieste)")
+        lookup.activityAt = System.currentTimeMillis()
+        lookup.hops++
+        val what = when (lookup.kind) {
+            LookupKind.KEYWORD -> "keyword"
+            LookupKind.SOURCE -> "fonti"
+            LookupKind.NODES -> "nodi"
+        }
+        onLog("Kad: ricerca $what ${key.take(8)}..., salto a ${next.size} contatti (${lookup.requests} richieste)")
     }
 
     private fun expireLookups() {
@@ -1210,3 +1269,5 @@ internal fun ByteArray.toHex(): String {
     }
     return out.toString().uppercase()
 }
+
+            
