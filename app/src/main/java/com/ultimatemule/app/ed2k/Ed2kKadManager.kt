@@ -132,21 +132,25 @@ class Ed2kKadManager(private val configDir: File) {
         private fun publish(transfer: Ed2kTransfer) {
             synchronized(transfersLock) {
                 val current = _transfers.value
-                val index = current.indexOfFirst { it.md4Hash == transfer.md4Hash }
+                // Confronto case-insensitive: evita voci duplicate dello stesso file
+                // quando il link viene riavviato con l'hash in minuscolo/miuscolo.
+                val key = transfer.md4Hash.uppercase()
+                val index = current.indexOfFirst { it.md4Hash.uppercase() == key }
+                val normalized = transfer.copy(md4Hash = key)
                 _transfers.value =
-                    if (index < 0) current + transfer
-                    else current.toMutableList().also { it[index] = transfer }
+                    if (index < 0) current + normalized
+                    else current.toMutableList().also { it[index] = normalized }
             }
         }
 
         private fun transferOf(md4Hash: String): Ed2kTransfer? =
-            synchronized(transfersLock) { _transfers.value.firstOrNull { it.md4Hash == md4Hash } }
+            synchronized(transfersLock) { _transfers.value.firstOrNull { it.md4Hash.uppercase() == md4Hash.uppercase() } }
 
         /** Aggiorna solo il trasferimento indicato: gli altri restano come sono. */
         private fun update(md4Hash: String, transform: (Ed2kTransfer) -> Ed2kTransfer) {
             synchronized(transfersLock) {
                 val current = _transfers.value
-                val index = current.indexOfFirst { it.md4Hash == md4Hash }
+                val index = current.indexOfFirst { it.md4Hash.uppercase() == md4Hash.uppercase() }
                 if (index < 0) return
                 _transfers.value = current.toMutableList().also { it[index] = transform(it[index]) }
             }
@@ -1097,3 +1101,4 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 }
+       
