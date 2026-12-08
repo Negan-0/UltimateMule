@@ -93,7 +93,7 @@ class Ed2kPeerClient(
             output.write(buildHello())
             output.flush()
 
-            if (!waitForHello(input)) {
+            if (!waitForHello(input, output)) {
                 onStatus(0L, 0, "$peerIp:$peerPort non ha completato l'handshake")
                 return false
             }
@@ -118,7 +118,7 @@ class Ed2kPeerClient(
 
     // ------------------------------------------------------------------ setup
 
-    private fun waitForHello(input: InputStream): Boolean {
+    private fun waitForHello(input: InputStream, output: OutputStream): Boolean {
         val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline && !isCancelled()) {
             val packet = try {
@@ -130,6 +130,12 @@ class Ed2kPeerClient(
 
             when (packet.opcode) {
                 OP_HELLOANSWER -> return true
+                OP_HELLO -> {
+                    // Anche il peer sta salutando: senza una HELLOANSWER 
+                    // ci chiude la connessione prima di darci lo slot.
+                    output.write(buildHelloAnswer())
+                    output.flush()
+                }
                 OP_FILEREQANSNOFIL -> return false
             }
         }
@@ -301,7 +307,9 @@ class Ed2kPeerClient(
         body.write(clientHash)        // hash del client (16)
         body.w32(0L)                  // client ID: 0 finche' non si e' fatto login al server
         body.w16(clientTcpPort)       // porta TCP dichiarata
-        body.w8(2)                    // numero di tag
+        // Il numero di tag in OP_HELLO e' un uint32: con un solo byte i peer
+        // leggevano i byte dei tag come contatore e scartavano l'handshake.
+        body.w32(2L)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
         body.w8(0x82)                 // 0x02 string | 0x80 nome = ID numerico
@@ -314,6 +322,32 @@ class Ed2kPeerClient(
         body.w32(0x3DL)               // 0.61
 
         return buildPacket(OP_HELLO, body.toByteArray())
+    }
+
+    /**
+     * OP_HELLOANSWER: <hash 16><ID 4><porta 2><tag count 4><tag set><server IP 4><server porta 2>.
+     * Serve quando e' il peer a salutare per primo: senza risposta la connessione muore.
+     */
+    private fun buildHelloAnswer(): ByteArray {
+        val body = ByteArrayOutputStream()
+        body.write(clientHash)
+        body.w32(0L)                  // client ID
+        body.w16(clientTcpPort)
+        body.w32(2L)                  // numero di tag (uint32)
+
+        val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
+        body.w8(0x82)                 // string | nome = ID numerico
+        body.w8(0x01)                 // CT_NAME
+        body.w16(name.size)
+        body.write(name)
+
+        body.w8(0x83)
+        body.w8(0x11)                 // CT_VERSION
+        body.w32(0x3DL)
+
+        body.w32(0L)                  // server IP (sconosciuto)
+        body.w16(0)                   // server porta
+        return buildPacket(OP_HELLOANSWER, body.toByteArray())
     }
 
     private fun buildRequestParts(batch: List<LongArray>): ByteArray {
