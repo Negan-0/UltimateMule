@@ -436,7 +436,8 @@ class GlobalSearchEngine(private val configDir: File) {
     // 3. RICERCA PURA ED2K + KAD MULTI-SERVER (SOLO VERI FILE ED2K://)
     // =========================================================================
     private suspend fun searchEd2kAndKadNativeOnly(variants: List<String>): List<SearchResult> = coroutineScope {
-        val deduplicatedEd2k = linkedMapOf<String, SearchResult>()
+    val deduplicatedEd2k = linkedMapOf<String, SearchResult>()
+    Ed2kKadManager.ensureKadStarted(configDir) { /* silenzioso in ricerca */ }
         val ed2kManager = Ed2kKadManager(configDir)
         val serverCount = Ed2kKadManager.activeServers.size
         val kadNodes = Ed2kKadManager.activeKadNodesCount
