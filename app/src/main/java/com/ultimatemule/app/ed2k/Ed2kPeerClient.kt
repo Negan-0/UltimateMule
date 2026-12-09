@@ -337,29 +337,6 @@ class Ed2kPeerClient(
 
         return buildPacket(OP_HELLO, body.toByteArray())
     }
-
-    private fun waitForHello(input: InputStream, output: OutputStream): Boolean {
-        val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline && !isCancelled()) {
-            val packet = try {
-                readPacket(input)
-            } catch (_: SocketTimeoutException) {
-                continue
-            }
-            if (packet == null) return false
-
-            when (packet.opcode) {
-                OP_HELLOANSWER -> return true
-                OP_HELLO -> {
-                    output.write(buildHelloAnswer())
-                    output.flush()
-                    return true
-                }
-                OP_FILEREQANSNOFIL -> return false
-            }
-        }
-        return false
-	}
     /**
      * OP_HELLOANSWER: <hash 16><ID 4><porta 2><tag count 4><tag set><server IP 4><server porta 2>.
      * Serve quando e' il peer a salutare per primo: senza risposta la connessione muore.
