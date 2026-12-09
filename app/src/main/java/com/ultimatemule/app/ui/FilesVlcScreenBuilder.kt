@@ -32,6 +32,7 @@ object FilesVlcScreenBuilder {
     lateinit var filesListContainer: LinearLayout
 
     fun build(activity: MainActivity): LinearLayout {
+    	lastEd2kSignature = ""
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
 
