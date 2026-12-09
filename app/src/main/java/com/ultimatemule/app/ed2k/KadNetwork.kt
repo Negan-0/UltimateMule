@@ -605,7 +605,8 @@ class KadClient(
         val length = packet.length
         if (length < 2) return
 
-        val ip = packet.address?.hostAddress ?: return
+        val rawIp = packet.address?.hostAddress ?: return
+        val ip = rawIp.removePrefix("/").removePrefix("::ffff:") // Risolve il bug delle reti mobili 4G/5G
         val sourcePort = packet.port
         if (sourcePort <= 0) return
 
