@@ -60,8 +60,8 @@ class Ed2kPeerClient(
         private const val OP_QUEUERANK = 0x5C
 
         private const val CONNECT_TIMEOUT_MS = 8_000
-        private const val HANDSHAKE_TIMEOUT_MS = 20_000
-        private const val QUEUE_WAIT_MS = 90_000
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val QUEUE_WAIT_MS = 25_000L
         private const val BATCH_TIMEOUT_MS = 60_000
         private const val MAX_PACKET_SIZE = 8 * 1024 * 1024
     }
@@ -155,9 +155,13 @@ class Ed2kPeerClient(
             when (packet.opcode) {
                 OP_ACCEPTUPLOADREQ -> return true
                 OP_QUEUERANK -> {
-                    val rank = readUInt32(packet.payload, 0)
-                    onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
-                }
+				    val rank = readUInt32(packet.payload, 0)
+				    if (rank > 200L) {
+				        onStatus(0L, 0, "Coda troppo lunga su $peerIp:$peerPort ($rank), cambio fonte")
+				        return false
+				    }
+				    onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
+				}
                 OP_FILESTATUS -> onFileStatus(parseFileStatus(packet.payload))
                 OP_FILEREQANSNOFIL -> {
                     onStatus(0L, 0, "$peerIp:$peerPort non ha piu' il file")
