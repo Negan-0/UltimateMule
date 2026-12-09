@@ -453,7 +453,7 @@ class Ed2kKadManager(private val configDir: File) {
         val tokens = query.lowercase()
             .replace('.', ' ')
             .replace('_', ' ')
-            .split(' ')
+			.split(' ')
             .filter { it.isNotBlank() }
         if (tokens.isEmpty()) return emptyList()
 
@@ -812,12 +812,13 @@ class Ed2kKadManager(private val configDir: File) {
                             val count = buf.get().toInt() and 0xFF
                             for (i in 0 until count) {
                                 if (buf.remaining() < 6) break
-                                val ipInt = buf.int
+                                val ipInt = buf.int.toLong() and 0xFFFFFFFFL
                                 val port = buf.short.toInt() and 0xFFFF
-                                if (port <= 0) continue
-                                val ipStr = "${ipInt and 0xFF}.${(ipInt shr 8) and 0xFF}.${(ipInt shr 16) and 0xFF}.${(ipInt shr 24) and 0xFF}"
-                                if (port > 0 && ipInt != 0) {
-                                    sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
+                                if (port > 0 && ipInt >= 16777216L) {
+                                    val ipStr = "${ipInt and 0xFF}.${(ipInt shr 8) and 0xFF}.${(ipInt shr 16) and 0xFF}.${(ipInt shr 24) and 0xFF}"
+                                    if (!ipStr.startsWith("0.") && !ipStr.startsWith("127.") && !ipStr.startsWith("10.") && !ipStr.startsWith("192.168.")) {
+                                        sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
+                                    }
                                 }
                             }
                         }
@@ -841,21 +842,21 @@ class Ed2kKadManager(private val configDir: File) {
                 val existing = hashFile.readBytes()
                 if (existing.size == 16) return existing
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
 
         val fresh = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        fresh[5] = 0x0E.toByte()  // Magic byte ufficiale eMule
+        fresh[14] = 0x6F.toByte() // Magic byte ufficiale eMule
         try {
             configDir.mkdirs()
             hashFile.writeBytes(fresh)
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         return fresh
     }
 
     private fun hexToBytes(hex: String): ByteArray {
         val clean = hex.trim()
-        if (clean.length < 32) return ByteArray(16)
+		if (clean.length < 32) return ByteArray(16)
         return ByteArray(16) { i ->
             clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
         }
