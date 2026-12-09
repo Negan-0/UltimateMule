@@ -401,7 +401,7 @@ class KadClient(
         private set
 
     /** Richieste in attesa di risposta: indirizzo -> scadenza. */
-    private val pending = ConcurrentHashMap<String, Long>()
+
 
     /** Ricerche di nodi in corso, per chiave (target in esadecimale). */
     private val lookups = ConcurrentHashMap<String, Lookup>()
