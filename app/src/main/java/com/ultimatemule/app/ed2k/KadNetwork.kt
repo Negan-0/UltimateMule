@@ -611,9 +611,12 @@ class KadClient(
         if (sourcePort <= 0) return
 
         // Una risposta da questo indirizzo vale come prova di vita: annulla i fallimenti.
-        if (pending.remove("$ip:$sourcePort") != null) {
-            table?.markAlive(ip, sourcePort)
-        }
+        val matchedKey = pending.entries.firstOrNull { (_, req) ->
+		    req.ip == ip && req.udpPort == sourcePort
+		}?.key
+		if (matchedKey != null && pending.remove(matchedKey) != null) {
+		    table?.markAlive(ip, sourcePort)
+		}
 
         val data = packet.data
         val protocol = data[0].toInt() and 0xFF
@@ -749,7 +752,7 @@ class KadClient(
 
     private fun buildFindNodeRequest(target: ByteArray, receiverId: ByteArray): ByteArray {
         val payload = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(0x00.toByte()) // 0x00 = KAD2_FIND_NODE (non inviare 11!)
+            put(KADEMLIA_FIND_NODE.toByte()) // 0x00 = KAD2_FIND_NODE (non inviare 11!)
             put(target)
             put(receiverId)
         }.array()
@@ -1150,40 +1153,49 @@ class KadClient(
      * Invia una richiesta che si aspetta una risposta: se non arriva entro il
      * timeout, il contatto accumula un fallimento (e dopo MAX_FAILURES esce).
      */
+    private data class PendingReq(
+	    val ip: String,
+	    val udpPort: Int,
+	    val deadline: Long
+	)
+	
+	private val pending = ConcurrentHashMap<String, PendingReq>()
+	
     private fun sendTracked(packet: ByteArray, contact: KadContact) {
-        pending["${contact.ip}:${contact.udpPort}"] = System.currentTimeMillis() + ACK_TIMEOUT_MS
-        send(packet, contact)
-    }
+    val key = "${contact.ip}:${contact.udpPort}:${System.nanoTime()}"
+	    pending[key] = PendingReq(
+	        ip = contact.ip,
+	        udpPort = contact.udpPort,
+	        deadline = System.currentTimeMillis() + ACK_TIMEOUT_MS
+	    )
+	    send(packet, contact)
+	}
 
     /** Controlla le richieste scadute, marca i fallimenti e rimuove i nodi morti. */
     private fun sweepTimeouts(routing: KadRoutingTable) {
-        val now = System.currentTimeMillis()
-        var failed = 0
-
-        val iterator = pending.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.value > now) continue
-            iterator.remove()
-
-            val parts = entry.key.split(":")
-            if (parts.size == 2) {
-                val port = parts[1].toIntOrNull() ?: continue
-                routing.markFailure(parts[0], port)
-                failed++
-            }
-        }
-
-        if (failed == 0) return
-
-        val dead = routing.contactsToPurge(MAX_FAILURES)
-        dead.forEach { routing.remove(it.id) }
-
-        onLog(
-            "Kad: $failed richieste senza risposta" +
-                if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
-        )
-    }
+	    val now = System.currentTimeMillis()
+	    var failed = 0
+	
+	    val iterator = pending.entries.iterator()
+	    while (iterator.hasNext()) {
+	        val entry = iterator.next()
+	        if (entry.value.deadline > now) continue
+	        iterator.remove()
+	
+	        routing.markFailure(entry.value.ip, entry.value.udpPort)
+	        failed++
+	    }
+	
+	    if (failed == 0) return
+	
+	    val dead = routing.contactsToPurge(MAX_FAILURES)
+	    dead.forEach { routing.remove(it.id) }
+	
+	    onLog(
+	        "Kad: $failed richieste senza risposta" +
+	            if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
+	    )
+	}
 
     /** HELLO ai contatti che non si fanno sentire da troppo tempo. */
     private fun pingIdleContacts(routing: KadRoutingTable) {
@@ -1341,4 +1353,3 @@ internal fun ByteArray.toHex(): String {
     }
     return out.toString().uppercase()
 }
-            
