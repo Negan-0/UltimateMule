@@ -748,7 +748,7 @@ class KadClient(
 
     private fun buildFindNodeRequest(target: ByteArray, receiverId: ByteArray): ByteArray {
         val payload = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(KADEMLIA_FIND_NODE.toByte())
+            put(0x00.toByte()) // 0x00 = KAD2_FIND_NODE (non inviare 11!)
             put(target)
             put(receiverId)
         }.array()
