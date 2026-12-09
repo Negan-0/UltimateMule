@@ -59,9 +59,9 @@ class Ed2kPeerClient(
         private const val OP_CANCELTRANSFER = 0x56
         private const val OP_QUEUERANK = 0x5C
 
-        private const val CONNECT_TIMEOUT_MS = 8_000
-        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
-        private const val QUEUE_WAIT_MS = 25_000L
+        private const val CONNECT_TIMEOUT_MS = 4_000
+        private const val HANDSHAKE_TIMEOUT_MS = 6_000
+        private const val QUEUE_WAIT_MS = 12_000
         private const val BATCH_TIMEOUT_MS = 60_000
         private const val MAX_PACKET_SIZE = 8 * 1024 * 1024
     }
