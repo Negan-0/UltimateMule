@@ -28,14 +28,18 @@ class P2PEngineService : Service() {
         const val EXTRA_STATUS_TEXT = "extra_status_text"
 
         fun updateNotificationStatus(context: Context, statusText: String) {
-            val intent = Intent(context, P2PEngineService::class.java).apply {
-                action = ACTION_UPDATE_STATUS
-                putExtra(EXTRA_STATUS_TEXT, statusText)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+	            val intent = Intent(context, P2PEngineService::class.java).apply {
+                    action = ACTION_UPDATE_STATUS
+                    putExtra(EXTRA_STATUS_TEXT, statusText)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Throwable) {
+                
             }
         }
     }
