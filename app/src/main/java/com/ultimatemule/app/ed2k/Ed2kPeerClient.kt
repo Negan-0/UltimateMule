@@ -304,25 +304,62 @@ class Ed2kPeerClient(
     private fun buildHello(): ByteArray {
         val body = ByteArrayOutputStream()
         body.w8(0x10)                 // Hash length (16 byte)
-        body.write(clientHash)        // Hash del client (16 byte con flag eMule)
+        body.write(clientHash)        // Hash del client (16 byte)
         body.w32(0L)                  // Client ID (0 finché non autenticato)
-        body.w16(clientTcpPort)       // Porta TCP dichiarata (4662)
-        body.w32(2L)                  // Numero di tag (uint32)
+        body.w16(clientTcpPort)       // Porta TCP locale dichiarata (4662)
+        body.w32(4L)                  // 4 Tag obbligatori
 
-        val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
+        // Tag 1: CT_NAME (0x01)
+        val name = "UltimateMule".toByteArray(Charsets.UTF_8)
         body.w8(0x82)                 // Stringa con short tag
         body.w8(0x01)                 // CT_NAME
         body.w16(name.size)
         body.write(name)
 
+        // Tag 2: CT_VERSION (0x11)
         body.w8(0x83)                 // Uint32 con short tag
         body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3DL)               // Versione 0.61
+        body.w32(0x3CL)               // eDonkey v60
 
-        // In OP_HELLO i tag chiudono il pacchetto: NIENTE byte server aggiuntivi
+        // Tag 3: CT_PORT (0x0F)
+        body.w8(0x88)                 // Uint16 con short tag
+        body.w8(0x0F)                 // CT_PORT
+        body.w16(clientTcpPort)
+
+        // Tag 4: CT_EMULE_VERSION (0xFB) - Identifica il client come eMule 0.50a moderno
+        body.w8(0x83)                 // Uint32 con short tag
+        body.w8(0xFB.toInt())         // CT_EMULE_VERSION
+        body.w32(0x00640080L)         // Magic version eMule 0.50a
+
+        // 6 BYTE OBBLIGATORI RFC eMule a fine pacchetto
+        body.w32(0L)                  // Server IP (0 = sconosciuto)
+        body.w16(0)                   // Server Port
+
         return buildPacket(OP_HELLO, body.toByteArray())
-	}
+    }
 
+    private fun waitForHello(input: InputStream, output: OutputStream): Boolean {
+        val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline && !isCancelled()) {
+            val packet = try {
+                readPacket(input)
+            } catch (_: SocketTimeoutException) {
+                continue
+            }
+            if (packet == null) return false
+
+            when (packet.opcode) {
+                OP_HELLOANSWER -> return true
+                OP_HELLO -> {
+                    output.write(buildHelloAnswer())
+                    output.flush()
+                    return true
+                }
+                OP_FILEREQANSNOFIL -> return false
+            }
+        }
+        return false
+	}
     /**
      * OP_HELLOANSWER: <hash 16><ID 4><porta 2><tag count 4><tag set><server IP 4><server porta 2>.
      * Serve quando e' il peer a salutare per primo: senza risposta la connessione muore.
