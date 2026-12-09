@@ -44,7 +44,7 @@ class Ed2kPeerClient(
 
     companion object {
         const val PART_SIZE = 9_728_000L       // PARTSIZE eMule
-        private const val BLOCK_SIZE = 180_000L // EMBLOCKSIZE
+        private const val BLOCK_SIZE = 184_320L // 180 * 1024 standard EMBLOCKSIZE
         private const val BLOCKS_PER_REQUEST = 3
 
         private const val OP_HELLO = 0x01
@@ -206,22 +206,22 @@ class Ed2kPeerClient(
                     if (packet == null) return false
 
                     when (packet.opcode) {
-                        OP_SENDINGPART -> {
-                            val payload = packet.payload
-                            if (payload.size >= 24) {
-                                val start = readUInt32(payload, 16)
-                                val end = readUInt32(payload, 20) // inclusivo
-                                val length = (end - start + 1)
-                                if (length > 0 && payload.size >= 24 + length && start < fileSize) {
-                                    raf.seek(start)
-                                    raf.write(payload, 24, length.toInt())
-                                    downloaded += length
-                                    speedWindowBytes += length
-                                    markDone(done, start, end)
-                                    pending--
-                                }
-                            }
-                        }
+					    OP_SENDINGPART -> {
+					        val payload = packet.payload
+					        if (payload.size > 24) {
+					            val start = readUInt32(payload, 16)
+					            val actualDataLen = payload.size - 24
+					            if (start < fileSize && actualDataLen > 0) {
+					                val writeLen = minOf(actualDataLen.toLong(), fileSize - start).toInt()
+					                raf.seek(start)
+					                raf.write(payload, 24, writeLen)
+					                downloaded += writeLen
+					                speedWindowBytes += writeLen
+					                markDone(done, start, start + writeLen - 1)
+					                pending--
+					            }
+					        }
+					    }
                         OP_FILEREQANSNOFIL -> return false
                         OP_CANCELTRANSFER -> return false
                     }
@@ -312,19 +312,18 @@ class Ed2kPeerClient(
         body.w32(2L)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        // Formato VECCHIO dei tag (obbligatorio in OP_HELLO/HELLOANSWER,
-        // prima che il peer sappia che supportiamo i tag compatti): il nome
-        // e' una stringa con lunghezza uint16, anche per gli ID numerici.
-        body.w8(0x02)                 // TAGTYPE_STRING
-        body.w16(1)                   // lunghezza del nome
+        body.w8(0x82)                 // 0x02 string | 0x80 nome = ID numerico
         body.w8(0x01)                 // CT_NAME
-        body.w16(name.size)           // lunghezza del valore
+        body.w16(name.size)
         body.write(name)
 
-        body.w8(0x03)                 // TAGTYPE_UINT32
-        body.w16(1)                   // lunghezza del nome
+        body.w8(0x83)                 // 0x03 uint32 | 0x80
         body.w8(0x11)                 // CT_VERSION
         body.w32(0x3DL)               // 0.61
+
+        // Obbligatori per la specifica RFC eMule (evita chiusura socket immediata dal peer)
+        body.w32(0L)                  // server IP (0 = sconosciuto/non connesso)
+        body.w16(0)                   // server porta
 
         return buildPacket(OP_HELLO, body.toByteArray())
     }
@@ -341,16 +340,14 @@ class Ed2kPeerClient(
         body.w32(2L)                  // numero di tag (uint32)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        body.w8(0x02)                 // TAGTYPE_STRING (formato vecchio)
-        body.w16(1)                   // lunghezza del nome
+        body.w8(0x82)                 // string | nome = ID numerico
         body.w8(0x01)                 // CT_NAME
-        body.w16(name.size)           // lunghezza del valore
+        body.w16(name.size)
         body.write(name)
 
-        body.w8(0x03)                 // TAGTYPE_UINT32 (formato vecchio)
-        body.w16(1)                   // lunghezza del nome
+        body.w8(0x83)
         body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3DL)               // 0.61
+        body.w32(0x3DL)
 
         body.w32(0L)                  // server IP (sconosciuto)
         body.w16(0)                   // server porta
