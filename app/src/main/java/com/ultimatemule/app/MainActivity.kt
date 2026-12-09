@@ -165,6 +165,7 @@ class MainActivity : Activity() {
     }
 
     private fun selectScreen(index: Int) {
+    	(findViewById<ScrollView>(android.R.id.content) ?: screenNetworks.parent?.parent as? ScrollView)?.scrollTo(0, 0)
         screenNetworks.visibility = if (index == 0) View.VISIBLE else View.GONE
         screenSearch.visibility = if (index == 1) View.VISIBLE else View.GONE
         screenTorrent.visibility = if (index == 2) View.VISIBLE else View.GONE
@@ -222,6 +223,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainScope.cancel()
         vlcManager.release()
     }
 }
