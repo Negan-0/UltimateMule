@@ -165,7 +165,7 @@ class MainActivity : Activity() {
         onboardingWizard.checkAndRunNextStep()
     }
 
-    private fun selectScreen(index: Int) {
+    fun selectScreen(index: Int) {
     	(findViewById<ScrollView>(android.R.id.content) ?: screenNetworks.parent?.parent as? ScrollView)?.scrollTo(0, 0)
         screenNetworks.visibility = if (index == 0) View.VISIBLE else View.GONE
         screenSearch.visibility = if (index == 1) View.VISIBLE else View.GONE
