@@ -145,7 +145,14 @@ object NetworksScreenBuilder {
             }
             activity.serverListLog = logView
             addView(logView)
-
+            // Tasto rapido per copiare tutto il testo della console negli appunti
+            addView(UiComponents.compactButton(activity, "COPIA LOG NEGLI APPUNTI", "#374151") {
+                val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clip = android.content.ClipData.newPlainText("UltimateMuleLog", activity.serverListLog.text)
+                clipboard.setPrimaryClip(clip)
+                Toast.makeText(activity, "Log copiato negli appunti!", Toast.LENGTH_SHORT).show()
+            })
+            
             addView(UiComponents.sectionTitle(activity, "Aggiungi Nuovo Server eD2K Manuale (IP:Porta)"))
             val addSrvRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
