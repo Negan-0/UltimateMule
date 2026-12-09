@@ -38,6 +38,9 @@ class MainActivity : Activity() {
 
     private val mainScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
+    // Contenitore Scroll Principale
+    private lateinit var contentScroll: ScrollView
+
     // Le 6 Sezioni UI
     private lateinit var screenNetworks: LinearLayout
     private lateinit var screenSearch: LinearLayout
@@ -102,8 +105,8 @@ class MainActivity : Activity() {
         topBar.addView(btnQuickDisconnect)
         rootLayout.addView(topBar)
 
-        // --- CONTENITORE SCHERMATE ---
-        val contentScroll = ScrollView(this).apply {
+        // --- CONTENITORE SCHERMATE CON SCROLL ---
+        contentScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val contentHolder = LinearLayout(this).apply {
@@ -111,7 +114,7 @@ class MainActivity : Activity() {
             setPadding(22, 16, 22, 28)
         }
 
-        // Istanziamo le schermate richiamando i moduli dedicati (che scriveremo separatamente)
+        // Istanziamo le 6 schermate
         screenNetworks = com.ultimatemule.app.ui.NetworksScreenBuilder.build(this)
         screenSearch = com.ultimatemule.app.ui.SearchScreenBuilder.build(this)
         screenTorrent = com.ultimatemule.app.ui.TorrentScreenBuilder.build(this)
@@ -156,7 +159,11 @@ class MainActivity : Activity() {
 
         observeEd2kEngineState()
         observeTorrentEngineState()
-        P2PEngineService.updateNotificationStatus(this, "Servizio P2P pronto")
+
+        try {
+            P2PEngineService.updateNotificationStatus(this, "Servizio P2P pronto")
+        } catch (_: Throwable) {}
+
         selectScreen(0)
     }
 
@@ -166,7 +173,10 @@ class MainActivity : Activity() {
     }
 
     fun selectScreen(index: Int) {
-    	(findViewById<ScrollView>(android.R.id.content) ?: screenNetworks.parent?.parent as? ScrollView)?.scrollTo(0, 0)
+        if (::contentScroll.isInitialized) {
+            contentScroll.scrollTo(0, 0)
+        }
+
         screenNetworks.visibility = if (index == 0) View.VISIBLE else View.GONE
         screenSearch.visibility = if (index == 1) View.VISIBLE else View.GONE
         screenTorrent.visibility = if (index == 2) View.VISIBLE else View.GONE
@@ -200,7 +210,9 @@ class MainActivity : Activity() {
         com.ultimatemule.app.ui.IrcScreenBuilder.disconnectIrc(this)
         torrentEngine.stopKeepFiles()
         vlcManager.stopAndDetach()
-        stopService(Intent(this, P2PEngineService::class.java))
+        try {
+            stopService(Intent(this, P2PEngineService::class.java))
+        } catch (_: Throwable) {}
 
         topStatusBanner.text = "UltimateMule  |  DISCONNESSO"
         Toast.makeText(this, "Scollegato da tutte le reti P2P.", Toast.LENGTH_SHORT).show()
