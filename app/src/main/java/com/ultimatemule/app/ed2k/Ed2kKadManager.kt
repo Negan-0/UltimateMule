@@ -155,6 +155,17 @@ class Ed2kKadManager(private val configDir: File) {
                 _transfers.value = current.toMutableList().also { it[index] = transform(it[index]) }
             }
         }
+        
+        fun ensureKadStarted(configDir: File, onLog: (String) -> Unit) {
+		    if (kadClient == null || !kadClient!!.isConnected()) {
+		        val kadFile = File(configDir, "nodes.dat")
+		        if (kadFile.exists() && kadFile.length() > 0) {
+		            val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+		            client.start(kadFile)
+		            activeKadNodesCount = client.contactCount()
+		        }
+		    }
+		}
 
         fun activeTransfers(): List<Ed2kTransfer> =
             _transfers.value.filter { !it.completed && it.error == null }
@@ -336,11 +347,9 @@ class Ed2kKadManager(private val configDir: File) {
         }
 
         if (aliveKeys.isNotEmpty()) {
-            val removed = activeServers.keys.filter { it !in aliveKeys }
-            removed.forEach { activeServers.remove(it) }
-            if (removed.isNotEmpty()) {
-                onLog("Ping eD2K: rimossi ${removed.size} server che non rispondono.")
-            }
+            onLog("Ping eD2K: ${aliveKeys.size} server confermati reattivi.")
+        } else {
+            onLog("Ping eD2K UDP filtrato dalla rete: mantengo i server verificati.")
         }
         aliveKeys.size
     }
@@ -461,7 +470,7 @@ class Ed2kKadManager(private val configDir: File) {
         val matching = hits.filter { hit ->
             val name = hit.fileName.lowercase().replace('.', ' ').replace('_', ' ')
             required.all { name.contains(it) }
-       }
+        }
 
         return (matching.ifEmpty { hits }).map { hit ->
             Ed2kRawFileHit(
@@ -803,16 +812,13 @@ class Ed2kKadManager(private val configDir: File) {
                             val count = buf.get().toInt() and 0xFF
                             for (i in 0 until count) {
                                 if (buf.remaining() < 6) break
-                                val id = buf.int
+                                val ipInt = buf.int
                                 val port = buf.short.toInt() and 0xFFFF
-                                if (port <= 0 || id == 0) continue
-                                // Le fonti low-ID (< 16.777.216) hanno un ID casuale, non un IP:
-                                // convertirle produce indirizzi spazzatura (es. 252.x) e
-                                // "connessione rifiutata". Si tengono solo le high-ID,
-                                // che hanno IP pubblico diretto.
-                                if (id < 0x01000000) continue
-                                val ipStr = "${id and 0xFF}.${(id shr 8) and 0xFF}.${(id shr 16) and 0xFF}.${(id shr 24) and 0xFF}"
-                                sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
+                                if (port <= 0) continue
+                                val ipStr = "${ipInt and 0xFF}.${(ipInt shr 8) and 0xFF}.${(ipInt shr 16) and 0xFF}.${(ipInt shr 24) and 0xFF}"
+                                if (port > 0 && ipInt != 0) {
+                                    sources["$ipStr:$port"] = Ed2kPeerSource(ipStr, port)
+                                }
                             }
                         }
                     } catch (_: Exception) {}
