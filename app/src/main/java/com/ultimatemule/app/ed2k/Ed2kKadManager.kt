@@ -653,76 +653,91 @@ class Ed2kKadManager(private val configDir: File) {
     ) {
         val selfJob = currentCoroutineContext()[Job]
         try {
-            update(md4Hash) {
-                it.copy(
-                    downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
-                    statusText = "Ricerca fonti su Server eD2K + Nodi KAD..."
-                )
-            }
-
-            val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
-                .distinctBy { "${it.ip}:${it.port}" }
-
-            // FILTRO RIGOROSO HIGH-ID: Scarta LowID (< 16777216) e IP non raggiungibili
-            val validSources = rawSources.filter { peer ->
-                val parts = peer.ip.split(".")
-                if (parts.size != 4) false
-                else {
-                    val first = parts[0].toIntOrNull() ?: 0
-                    first in 1..223 && first != 10 && first != 127 && first != 192
-                }
-            }
-
-            val totalFoundSources = validSources.size
-
-            update(md4Hash) {
-                it.copy(
-                    activeSources = totalFoundSources,
-                    statusText = if (totalFoundSources > 0) {
-                        "$totalFoundSources fonti valide, connessione in corso..."
-                    } else {
-                        "Nessuna fonte High-ID raggiungibile direttamente."
-                    }
-                )
-            }
-
             var downloaded = if (partFile.exists()) partFile.length() else 0L
             var completed = false
+            var totalFoundSources = 0
             val clientHash = getOrCreateClientHash()
+            val maxAttempts = 3
 
-            for (peer in validSources.take(MAX_PEERS_PER_FILE)) {
+            for (attempt in 1..maxAttempts) {
                 if (selfJob?.isActive != true) return
 
-                val peerClient = Ed2kPeerClient(
-                    peerIp = peer.ip,
-                    peerPort = peer.port,
-                    fileHash = hexToBytes(md4Hash),
-                    fileSize = fileSize,
-                    partFile = partFile,
-                    clientHash = clientHash,
-                    clientTcpPort = 4662,
-                    onStatus = { downloadedBytes, speed, message ->
-                        downloaded = maxOf(downloaded, downloadedBytes)
-                        val percent = if (fileSize > 0) {
-                            ((downloaded * 100) / fileSize).toInt().coerceIn(0, 100)
-                        } else 0
-                        update(md4Hash) {
-                            it.copy(
-                                downloadedBytes = downloaded,
-                                totalBytes = fileSize,
-                                progressPercent = percent,
-                                speedKbps = speed,
-                                activeSources = totalFoundSources,
-                                statusText = message
-                            )
+                update(md4Hash) {
+                    it.copy(
+                        downloadedBytes = downloaded,
+                        statusText = if (attempt == 1) {
+                            "Ricerca fonti su Server eD2K + Nodi KAD..."
+                        } else {
+                            "Tentativo $attempt/$maxAttempts: ricerca nuove fonti..."
                         }
-                    },
-                    isCancelled = { selfJob?.isActive != true }
-                )
+                    )
+                }
 
-                if (peerClient.download()) {
-                    completed = true
-                    break
+                val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
+                    .distinctBy { "${it.ip}:${it.port}" }
+
+                val validSources = rawSources.filter { peer ->
+                    val parts = peer.ip.split(".")
+                    if (parts.size != 4) false
+                    else {
+                        val first = parts[0].toIntOrNull() ?: 0
+                        first in 1..223 && first != 10 && first != 127 && first != 192
+                    }
+                }
+
+                totalFoundSources = validSources.size
+
+                update(md4Hash) {
+                    it.copy(
+                        activeSources = totalFoundSources,
+                        statusText = if (totalFoundSources > 0) {
+                            "$totalFoundSources fonti valide (tentativo $attempt/$maxAttempts)..."
+                        } else {
+                            "Nessuna fonte High-ID al tentativo $attempt/$maxAttempts"
+                        }
+                    )
+                }
+
+                for (peer in validSources.take(MAX_PEERS_PER_FILE)) {
+                    if (selfJob?.isActive != true) return
+
+                    val peerClient = Ed2kPeerClient(
+                        peerIp = peer.ip,
+                        peerPort = peer.port,
+                        fileHash = hexToBytes(md4Hash),
+                        fileSize = fileSize,
+                        partFile = partFile,
+                        clientHash = clientHash,
+                        clientTcpPort = 4662,
+                        onStatus = { downloadedBytes, speed, message ->
+                            downloaded = maxOf(downloaded, downloadedBytes)
+                            val percent = if (fileSize > 0) {
+                                ((downloaded * 100) / fileSize).toInt().coerceIn(0, 100)
+                            } else 0
+                            update(md4Hash) {
+                                it.copy(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = fileSize,
+                                    progressPercent = percent,
+                                    speedKbps = speed,
+                                    activeSources = totalFoundSources,
+                                    statusText = message
+                                )
+                            }
+                        },
+                        isCancelled = { selfJob?.isActive != true }
+                    )
+
+                    if (peerClient.download()) {
+                        completed = true
+                        break
+                    }
+                }
+
+                if (completed || (fileSize > 0 && downloaded >= fileSize)) break
+
+                if (attempt < maxAttempts) {
+                    delay(5_000L)
                 }
             }
 
@@ -748,8 +763,11 @@ class Ed2kKadManager(private val configDir: File) {
                         progressPercent = if (fileSize > 0) ((downloaded * 100) / fileSize).toInt() else 0,
                         speedKbps = 0,
                         activeSources = totalFoundSources,
-                        statusText = if (downloaded > 0) "Scaricati $downloaded byte (.part pronto per anteprima)"
-                        else "Fonti occupate/in coda: nuovo tentativo automatico..."
+                        statusText = if (downloaded > 0) {
+                            "Scaricati $downloaded byte (.part pronto per anteprima)"
+                        } else {
+                            "Nessuna fonte disponibile dopo $maxAttempts tentativi"
+                        }
                     )
                 }
             }
@@ -771,7 +789,7 @@ class Ed2kKadManager(private val configDir: File) {
             val hashBytes = hexToBytes(md4HashHex)
             if (hashBytes.size != 16) return@withContext emptyList()
 
-            val servers = if (activeServers.isNotEmpty()) activeServers.values.take(12) else VERIFIED_LIVE_SERVERS.take(10)
+            val servers = if (activeServers.isNotEmpty()) activeServers.values.take(25) else VERIFIED_LIVE_SERVERS.take(10)
 
             // OP_GLOBGETSOURCES (0x9A) e OP_GLOBGETSOURCES2 (0x94)
             val pkt9A = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -804,7 +822,7 @@ class Ed2kKadManager(private val configDir: File) {
 
                 val recvBuf = ByteArray(16384)
                 val start = System.currentTimeMillis()
-                while (System.currentTimeMillis() - start < 2200) {
+                while (System.currentTimeMillis() - start < 4000) {
                     try {
                         val dp = DatagramPacket(recvBuf, recvBuf.size)
                         socket.receive(dp)
