@@ -303,30 +303,25 @@ class Ed2kPeerClient(
 
     private fun buildHello(): ByteArray {
         val body = ByteArrayOutputStream()
-        body.w8(0x10)                 // versione client (0.16), come da OP_HELLO
-        body.write(clientHash)        // hash del client (16)
-        body.w32(0L)                  // client ID: 0 finche' non si e' fatto login al server
-        body.w16(clientTcpPort)       // porta TCP dichiarata
-        // Il numero di tag in OP_HELLO e' un uint32: con un solo byte i peer
-        // leggevano i byte dei tag come contatore e scartavano l'handshake.
-        body.w32(2L)
+        body.w8(0x10)                 // Hash length (16 byte)
+        body.write(clientHash)        // Hash del client (16 byte con flag eMule)
+        body.w32(0L)                  // Client ID (0 finché non autenticato)
+        body.w16(clientTcpPort)       // Porta TCP dichiarata (4662)
+        body.w32(2L)                  // Numero di tag (uint32)
 
         val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        body.w8(0x82)                 // 0x02 string | 0x80 nome = ID numerico
+        body.w8(0x82)                 // Stringa con short tag
         body.w8(0x01)                 // CT_NAME
         body.w16(name.size)
         body.write(name)
 
-        body.w8(0x83)                 // 0x03 uint32 | 0x80
+        body.w8(0x83)                 // Uint32 con short tag
         body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3DL)               // 0.61
+        body.w32(0x3DL)               // Versione 0.61
 
-        // Obbligatori per la specifica RFC eMule (evita chiusura socket immediata dal peer)
-        body.w32(0L)                  // server IP (0 = sconosciuto/non connesso)
-        body.w16(0)                   // server porta
-
+        // In OP_HELLO i tag chiudono il pacchetto: NIENTE byte server aggiuntivi
         return buildPacket(OP_HELLO, body.toByteArray())
-    }
+	}
 
     /**
      * OP_HELLOANSWER: <hash 16><ID 4><porta 2><tag count 4><tag set><server IP 4><server porta 2>.
