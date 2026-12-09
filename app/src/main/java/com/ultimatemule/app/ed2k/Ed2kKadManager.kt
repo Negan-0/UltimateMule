@@ -403,13 +403,17 @@ class Ed2kKadManager(private val configDir: File) {
                             // codice 200 e prima veniva scritto dentro nodes.dat.
                             val contacts = KadNodesDat.parse(bytes)
                             if (contacts.isNotEmpty()) {
-                                File(configDir, "nodes.dat").writeBytes(bytes)
-                                totalMergedNodes = contacts.size
-                                onLog("Caricati ${contacts.size} nodi KAD da $url")
-                            } else {
-                                onLog("nodes.dat non valido da $url (ignorato)")
-                            }
-                        }
+							    val outFile = File(configDir, "nodes.dat")
+							    val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
+							    if (!outFile.exists() || contacts.size >= existingCount) {
+							        outFile.writeBytes(bytes)
+							        totalMergedNodes = contacts.size
+							        onLog("Caricati ${contacts.size} nodi KAD da $url")
+							    } else {
+							        onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
+							    }
+							}
+						}
                     }
                 } catch (_: Exception) {}
             }
