@@ -340,7 +340,7 @@ class KadClient(
         private const val KADEMLIA_FIND_NODE = 11
 
         /** Un bucket non aggiornato da 10 minuti viene rinfrescato. */
-        private const val BUCKET_REFRESH_INTERVAL_MS = 10 * 60 * 1000L
+        private const val BUCKET_REFRESH_INTERVAL_MS = 20 * 60 * 1000L
 
         /** Bucket rinfrescati per ciclo di manutenzione (30 s): limita il traffico. */
         private const val BUCKETS_PER_CYCLE = 4
@@ -349,10 +349,10 @@ class KadClient(
         private const val REQUESTS_PER_BUCKET = 3
 
         /** Nessuna risposta entro questo tempo = richiesta fallita. */
-        private const val ACK_TIMEOUT_MS = 12_000L
+        private const val ACK_TIMEOUT_MS = 25_000L
 
         /** Dopo 3 richieste senza risposta il contatto esce dalla tabella. */
-        private const val MAX_FAILURES = 3
+        private const val MAX_FAILURES = 10
 
         /** Un contatto non risentito da 15 minuti va interrogato con un HELLO. */
         private const val IDLE_PING_MS = 15 * 60 * 1000L
