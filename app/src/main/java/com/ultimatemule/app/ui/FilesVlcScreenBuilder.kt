@@ -175,11 +175,10 @@ object FilesVlcScreenBuilder {
             else -> {}
         }
     }
-
     /**
      * Disegna TUTTI i trasferimenti eMule: ognuno ha il suo stato e il suo file,
      * quindi avviare un secondo download non fa sparire il primo dall'elenco.
-     */
+     */  
     fun updateEd2kTransfers(activity: MainActivity, list: List<Ed2kTransfer>) {
         if (list.isEmpty()) {
             activeEd2kTitleInFiles.text = "Nessun trasferimento eMule attivo."
@@ -192,16 +191,19 @@ object FilesVlcScreenBuilder {
         }
 
         val active = list.firstOrNull { !it.completed && it.error == null }
-        activeEd2kTitleInFiles.text = if (active != null) {
-            "${active.fileName}\n${active.statusText} | ${active.speedKbps} KB/s | Fonti: ${active.activeSources}"
+        val countActive = list.count { !it.completed && it.error == null }
+        val totalSpeed = list.sumOf { it.speedKbps }
+
+        // Intestazione sintetica (non ripete più il nome del file)
+        activeEd2kTitleInFiles.text = if (countActive > 0) {
+            "Download attivi: $countActive | Velocità totale: $totalSpeed KB/s"
         } else {
-            "${list.size} file in elenco: nessun download in corso"
+            "${list.size} file in elenco: trasferimenti completati o in pausa"
         }
         activeEd2kProgressInFiles.progress = active?.progressPercent ?: 100
 
-        // Ridisegnare le righe a ogni aggiornamento farebbe lampeggiare l'elenco.
         val signature = list.joinToString("|") {
-            "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}"
+            "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}:${it.speedKbps}"
         }
         if (signature == lastEd2kSignature) return
         lastEd2kSignature = signature
@@ -212,12 +214,12 @@ object FilesVlcScreenBuilder {
             val partFile = transfer.partFile
 
             val label = buildString {
-                append(if (transfer.completed) "OK " else "${transfer.progressPercent}% ")
+                append(if (transfer.completed) "COMPLETATO " else "${transfer.progressPercent}% ")
                 append(transfer.fileName)
-                append("\n")
+                append("\nStato: ")
                 append(transfer.statusText)
                 if (!transfer.completed && transfer.error == null) {
-                    append(" | ${transfer.speedKbps} KB/s | fonti ${transfer.activeSources}")
+                    append(" | ${transfer.speedKbps} KB/s | Fonti: ${transfer.activeSources}")
                 }
             }
 
@@ -236,7 +238,7 @@ object FilesVlcScreenBuilder {
                     UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, finalFile)
                 })
             } else if (partFile.exists() && partFile.length() > 0L) {
-                buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA", "#0284C7", 1f) {
+                buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
                     UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, partFile)
                 })
             }
