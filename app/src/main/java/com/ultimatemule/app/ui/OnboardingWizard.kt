@@ -23,19 +23,27 @@ class OnboardingWizard(private val activity: Activity) {
         val prefs = activity.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
 
         // PASSO 1: Accesso completo a tutti i file (Android 11 - Android 16+)
-        if (!Environment.isExternalStorageManager()) {
-            isWizardDialogShowing = true
-            AlertDialog.Builder(activity)
-                .setTitle("Passo 1 di 3: Sblocco Memoria")
-                .setMessage("Benvenuto in UltimateMule.\nConcedi l'accesso ai file per salvare e leggere liberamente le cartelle Incoming, Temp e Config nella memoria interna.")
-                .setCancelable(false)
-                .setPositiveButton("SBLOCCA ORA") { _, _ ->
-                    isWizardDialogShowing = false
-                    requestAllFilesAccess(activity)
-                }
-                .show()
-            return
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+		        isWizardDialogShowing = true
+		        AlertDialog.Builder(activity)
+		            .setTitle("Passo 1 di 3: Sblocco Memoria")
+		            .setMessage("Benvenuto in UltimateMule.\nConcedi l'accesso ai file per salvare e leggere liberamente le cartelle Incoming, Temp e Config nella memoria interna.")
+		            .setCancelable(false)
+		            .setPositiveButton("SBLOCCA ORA") { _, _ ->
+		                isWizardDialogShowing = false
+		                requestAllFilesAccess(activity)
+		            }
+		            .show()
+		        return
+		    }
+		} else {
+		    // Android 10 e inferiori usano i permessi classici di lettura/scrittura
+		    if (activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+		        activity.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), 100)
+		        return
+		    }
+		}
 
         // PASSO 2: Scelta e creazione della cartella Incoming / Temp / Config
         if (!prefs.getBoolean("wizard_folder_configured", false)) {
