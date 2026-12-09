@@ -46,6 +46,7 @@ class VlcPlayerManager(private val context: Context) {
                 add("--no-spu")
                 add("--audio-language=it,ita,italiano,en,eng,und")
                 add("--avcodec-fast")
+                add("--avi-index=2")
             } else {
                 add("--no-drop-late-frames")
                 add("--no-skip-frames")
@@ -81,6 +82,7 @@ class VlcPlayerManager(private val context: Context) {
     ): MediaPlayer {
         val trimmedUrl = streamUrl.trim()
         val lowerUrl = trimmedUrl.lowercase()
+        val isPartFile = lowerUrl.endsWith(".part") || lowerUrl.contains("/temp/")
 
         val isTorrentFile = trimmedUrl.startsWith("/") ||
             trimmedUrl.startsWith("file://") ||
@@ -110,6 +112,10 @@ class VlcPlayerManager(private val context: Context) {
                 addOption(":file-caching=2500")
                 addOption(":no-spu")
                 addOption(":audio-language=it,ita,italiano,en,eng,und")
+                if (isPartFile) {
+                    addOption(":demux=avformat")
+                    addOption(":avi-index=2")
+                }
             } else {
                 setHWDecoderEnabled(true, true)
                 addOption(":http-reconnect")
