@@ -217,6 +217,7 @@ object SearchScreenBuilder {
 
                 btnRow.addView(UiComponents.compactRowButton(activity, "SCARICA ($netTag)", "#16A34A", 1f) {
                     FilesVlcScreenBuilder.dispatchDownload(activity, res)
+                    activity.selectScreen(4)
                 })
 
                 card.addView(titleView)
