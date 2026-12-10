@@ -661,69 +661,60 @@ class Ed2kKadManager(private val configDir: File) {
     ) {
         val selfJob = currentCoroutineContext()[Job]
         try {
-            var downloaded = if (partFile.exists()) partFile.length() else 0L
             var completed = false
-            var totalFoundSources = 0
+            var downloaded = 0L
             val clientHash = getOrCreateClientHash()
-            val maxAttempts = 3
 
-            for (attempt in 1..maxAttempts) {
-                if (selfJob?.isActive != true) return
+            // FIX "mai scarica": ciclo persistente. Finché il job è vivo e il file
+            // non è completo, si ricercano le fonti e si riprova, senza limite di tentativi.
+            while (!completed && selfJob?.isActive == true) {
 
                 update(md4Hash) {
-                    it.copy(
-                        downloadedBytes = downloaded,
-                        statusText = if (attempt == 1) {
-                            "Ricerca fonti su Server eD2K + Nodi KAD..."
-                        } else {
-                            "Tentativo $attempt/$maxAttempts: ricerca nuove fonti..."
-                        }
-                    )
+                    it.copy(statusText = "Ricerca fonti su Server eD2K + Nodi KAD...")
                 }
 
                 val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
                     .distinctBy { "${it.ip}:${it.port}" }
 
                 val validSources = rawSources.filter { peer ->
-				    val parts = peer.ip.split(".")
-				    if (parts.size != 4) return@filter false
-				
-				    val a = parts[0].toIntOrNull() ?: return@filter false
-				    val b = parts[1].toIntOrNull() ?: return@filter false
-				
-				    when {
-					    a == 0 || a >= 224 -> false
-				        a == 10 -> false
-				        a == 127 -> false
-				        a == 192 && b == 168 -> false
-				        a == 172 && b in 16..31 -> false
-				        else -> true
-				    }
-				}
+                    val parts = peer.ip.split(".")
+                    if (parts.size != 4) return@filter false
+                    val a = parts[0].toIntOrNull() ?: return@filter false
+                    val b = parts[1].toIntOrNull() ?: return@filter false
+                    when {
+                        a == 0 || a >= 224 -> false
+                        a == 10 -> false
+                        a == 127 -> false
+                        a == 192 && b == 168 -> false
+                        a == 172 && b in 16..31 -> false
+                        else -> true
+                    }
+                }
 
-                totalFoundSources = validSources.size
+                val totalFoundSources = validSources.size
 
                 update(md4Hash) {
                     it.copy(
                         activeSources = totalFoundSources,
                         statusText = if (totalFoundSources > 0) {
-                            "$totalFoundSources fonti valide (tentativo $attempt/$maxAttempts)..."
+                            "$totalFoundSources fonti valide, connessione ai peer..."
                         } else {
-                            "Nessuna fonte High-ID al tentativo $attempt/$maxAttempts"
+                            "Nessuna fonte trovata, nuova ricerca tra 90 secondi..."
                         }
                     )
                 }
 
-                val initialDownloaded = downloaded
-                val activeStreamClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
-                val stateMutex = kotlinx.coroutines.sync.Mutex()
                 val candidatePeers = validSources.take(MAX_PEERS_PER_FILE)
-
                 if (candidatePeers.isNotEmpty()) {
                     kotlinx.coroutines.coroutineScope {
+                        val scopeJob = this@coroutineScope.coroutineContext[Job]
+                        val activeStreamClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val stateMutex = kotlinx.coroutines.sync.Mutex()
+
                         val peerJobs = candidatePeers.map { peer ->
                             launch {
                                 if (selfJob?.isActive != true || completed) return@launch
+                                val myJob = coroutineContext[Job]
 
                                 val peerClient = Ed2kPeerClient(
                                     peerIp = peer.ip,
@@ -736,12 +727,12 @@ class Ed2kKadManager(private val configDir: File) {
                                     onStatus = { downloadedBytes, speed, message ->
                                         launch {
                                             stateMutex.withLock {
-                                                val progressed = downloadedBytes > initialDownloaded
-                                                if (progressed && activeStreamClaimed.compareAndSet(false, true)) {
-                                                    coroutineContext[Job]?.parent?.children?.forEach { sibling ->
-                                                        if (sibling != coroutineContext[Job]) {
-                                                            sibling.cancel()
-                                                        }
+                                                // FIX D11: il primo peer che riceve dati vince,
+                                                // e cancella i job dei PEER FRATELLI (prima puntava
+                                                // ai job sbagliati e tutti scrivevano sullo stesso .part)
+                                                if (downloadedBytes > 0 && activeStreamClaimed.compareAndSet(false, true)) {
+                                                    scopeJob?.children?.forEach { sibling ->
+                                                        if (sibling !== myJob) sibling.cancel()
                                                     }
                                                 }
                                                 downloaded = maxOf(downloaded, downloadedBytes)
@@ -766,71 +757,58 @@ class Ed2kKadManager(private val configDir: File) {
                                     }
                                 )
                                 update(md4Hash) {
-								    it.copy(
-								        activeSources = totalFoundSources,
-								        statusText = "Connessione peer ${peer.ip}:${peer.port}..."
-								    )
-								}
+                                    it.copy(statusText = "Connessione peer ${peer.ip}:${peer.port}...")
+                                }
                                 val ok = peerClient.download()
                                 if (ok) {
-                                    stateMutex.withLock {
-                                        completed = true
-                                    }
+                                    stateMutex.withLock { completed = true }
                                     update(md4Hash) {
-								        it.copy(
-								            statusText = "Peer ${peer.ip}:${peer.port} completato"
-								        )
-								    }
-                                    this@coroutineScope.coroutineContext[Job]?.cancelChildren()
+                                        it.copy(statusText = "Peer ${peer.ip}:${peer.port} completato")
+                                    }
                                 } else {
-                                	update(md4Hash) {
-								        it.copy(
-								            statusText = "Peer ${peer.ip}:${peer.port} non riuscito / in coda"
-								        )
-								    }
+                                    update(md4Hash) {
+                                        it.copy(statusText = "Peer ${peer.ip}:${peer.port} non riuscito / in coda")
+                                    }
                                 }
                             }
                         }
-
                         peerJobs.joinAll()
                     }
                 }
 
-                if (completed || (fileSize > 0 && downloaded >= fileSize)) break
+                if (completed) break
 
-                if (attempt < maxAttempts) {
-                    delay(5_000L)
-                }
+                // FIX "mai": non si abbandona mai — si riparte con una nuova ricerca fonti
+                delay(if (totalFoundSources == 0) 90_000L else 20_000L)
             }
 
-            if (completed || (fileSize > 0 && downloaded >= fileSize)) {
+            if (completed) {
+                // FIX D20: il file si dichiara completo SOLO quando il peer ha davvero
+                // scaricato tutto (ok = done.all). Niente più "Completato" con file di zeri.
                 if (finalFile.exists()) finalFile.delete()
-                partFile.renameTo(finalFile)
+                val renamed = partFile.renameTo(finalFile)
                 update(md4Hash) {
-                    it.copy(
-                        downloadedBytes = maxOf(downloaded, fileSize),
-                        totalBytes = fileSize,
-                        progressPercent = 100,
-                        speedKbps = 0,
-						statusText = "Completato in Incoming",
-                        completed = true,
-                        finalFile = finalFile
-                    )
+                    if (renamed && finalFile.exists()) {
+                        it.copy(
+                            downloadedBytes = fileSize,
+                            totalBytes = fileSize,
+                            progressPercent = 100,
+                            speedKbps = 0,
+                            statusText = "Completato in Incoming",
+                            completed = true,
+                            finalFile = finalFile
+                        )
+                    } else {
+                        // FIX D12: se il rename fallisce NON si mente all'utente
+                        it.copy(
+                            speedKbps = 0,
+                            statusText = "Download finito ma impossibile spostare in Incoming (file occupato?)"
+                        )
+                    }
                 }
             } else {
                 update(md4Hash) {
-                    it.copy(
-                        downloadedBytes = downloaded,
-                        totalBytes = fileSize,
-                        progressPercent = if (fileSize > 0) ((downloaded * 100) / fileSize).toInt() else 0,
-                        speedKbps = 0,
-                        activeSources = totalFoundSources,
-                        statusText = if (downloaded > 0) {
-                            "Scaricati $downloaded byte (.part pronto per anteprima)"
-                        } else {
-                            "Nessuna fonte disponibile dopo $maxAttempts tentativi"
-                        }
-                    )
+                    it.copy(speedKbps = 0, statusText = "In pausa")
                 }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -843,7 +821,7 @@ class Ed2kKadManager(private val configDir: File) {
                 )
             }
         }
-	}
+    }
 
     private suspend fun queryEd2kSourcesUdp(md4HashHex: String, fileSize: Long): List<Ed2kPeerSource> =
         withContext(Dispatchers.IO) {
@@ -857,7 +835,7 @@ class Ed2kKadManager(private val configDir: File) {
             val pkt9A = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
                 put(0xE3.toByte())
                 put(0x9A.toByte())
-                put(hashBytes)
+				put(hashBytes)
             }.array()
 
             val pkt94 = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -1199,3 +1177,5 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 }
+			
+   
