@@ -702,39 +702,69 @@ class Ed2kKadManager(private val configDir: File) {
                     )
                 }
 
-                for (peer in validSources.take(MAX_PEERS_PER_FILE)) {
-                    if (selfJob?.isActive != true) return
+                val initialDownloaded = downloaded
+                val activeStreamClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val stateMutex = kotlinx.coroutines.sync.Mutex()
+                val candidatePeers = validSources.take(4)
 
-                    val peerClient = Ed2kPeerClient(
-                        peerIp = peer.ip,
-                        peerPort = peer.port,
-                        fileHash = hexToBytes(md4Hash),
-                        fileSize = fileSize,
-                        partFile = partFile,
-                        clientHash = clientHash,
-                        clientTcpPort = 4662,
-                        onStatus = { downloadedBytes, speed, message ->
-                            downloaded = maxOf(downloaded, downloadedBytes)
-                            val percent = if (fileSize > 0) {
-                                ((downloaded * 100) / fileSize).toInt().coerceIn(0, 100)
-                            } else 0
-                            update(md4Hash) {
-                                it.copy(
-                                    downloadedBytes = downloaded,
-                                    totalBytes = fileSize,
-                                    progressPercent = percent,
-                                    speedKbps = speed,
-                                    activeSources = totalFoundSources,
-                                    statusText = message
+                if (candidatePeers.isNotEmpty()) {
+                    kotlinx.coroutines.coroutineScope {
+                        val peerJobs = candidatePeers.map { peer ->
+                            launch {
+                                if (selfJob?.isActive != true || completed) return@launch
+
+                                val peerClient = Ed2kPeerClient(
+                                    peerIp = peer.ip,
+                                    peerPort = peer.port,
+                                    fileHash = hexToBytes(md4Hash),
+                                    fileSize = fileSize,
+                                    partFile = partFile,
+                                    clientHash = clientHash,
+                                    clientTcpPort = 4662,
+                                    onStatus = { downloadedBytes, speed, message ->
+                                        launch {
+                                            stateMutex.withLock {
+                                                val progressed = downloadedBytes > initialDownloaded
+                                                if (progressed && activeStreamClaimed.compareAndSet(false, true)) {
+                                                    coroutineContext[Job]?.parent?.children?.forEach { sibling ->
+                                                        if (sibling != coroutineContext[Job]) {
+                                                            sibling.cancel()
+                                                        }
+                                                    }
+                                                }
+                                                downloaded = maxOf(downloaded, downloadedBytes)
+                                                val percent = if (fileSize > 0) {
+                                                    ((downloaded * 100) / fileSize).toInt().coerceIn(0, 100)
+                                                } else 0
+                                                update(md4Hash) {
+                                                    it.copy(
+                                                        downloadedBytes = downloaded,
+                                                        totalBytes = fileSize,
+                                                        progressPercent = percent,
+                                                        speedKbps = speed,
+                                                        activeSources = totalFoundSources,
+                                                        statusText = "[${peer.ip}:${peer.port}] $message"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    isCancelled = {
+                                        selfJob?.isActive != true || completed
+                                    }
                                 )
-                            }
-                        },
-                        isCancelled = { selfJob?.isActive != true }
-                    )
 
-                    if (peerClient.download()) {
-                        completed = true
-                        break
+                                val ok = peerClient.download()
+                                if (ok) {
+                                    stateMutex.withLock {
+                                        completed = true
+                                    }
+                                    this@coroutineScope.coroutineContext[Job]?.cancelChildren()
+                                }
+                            }
+                        }
+
+                        peerJobs.joinAll()
                     }
                 }
 
