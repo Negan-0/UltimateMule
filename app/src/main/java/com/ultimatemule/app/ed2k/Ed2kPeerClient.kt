@@ -5,29 +5,12 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.zip.Inflater
 
-/**
- * Client eD2K minimo per scaricare un singolo file da un peer.
- *
- * Il protocollo eD2K non e' "prendi i byte che arrivano dal socket": un peer accetta
- * un trasferimento solo dopo questa sequenza:
- *
- *   OP_HELLO (0x01)          -> OP_HELLOANSWER (0x4C)
- *   OP_SETREQFILEID (0x4F)   -> OP_FILESTATUS (0x50)   parti disponibili
- *   OP_STARTUPLOADREQ (0x54) -> OP_QUEUERANK (0x5C) ... OP_ACCEPTUPLOADREQ (0x55)
- *   OP_REQUESTPARTS (0x47)   -> OP_SENDINGPART (0x46)   dati veri
- *
- * Offset: sia in REQUESTPARTS sia in SENDINGPART l'estremo finale e' INCLUSIVO,
- * quindi la lunghezza del blocco e' (end - start + 1). Layout REQUESTPARTS:
- * <hash 16> <start[3] 4*3> <end[3] 4*3>.
- *
- * Formato pacchetto TCP: 0xE3 | lunghezza (4, include l'opcode) | opcode | payload.
- * Sono accettati anche 0xC5 (protocollo eMule), 0x01 e 0xD4 (payload compresso zlib).
- */
 class Ed2kPeerClient(
     private val peerIp: String,
     private val peerPort: Int,
@@ -43,11 +26,12 @@ class Ed2kPeerClient(
     private class Ed2kPacket(val opcode: Int, val payload: ByteArray)
 
     companion object {
-        const val PART_SIZE = 9_728_000L       // PARTSIZE eMule
-        private const val BLOCK_SIZE = 184_320L // 180 * 1024 standard EMBLOCKSIZE
+        const val PART_SIZE = 9_728_000L
+        private const val BLOCK_SIZE = 184_320L
         private const val BLOCKS_PER_REQUEST = 3
 
         private const val OP_HELLO = 0x01
+        private const val OP_COMPRESSEDPART = 0x40
         private const val OP_SENDINGPART = 0x46
         private const val OP_REQUESTPARTS = 0x47
         private const val OP_FILEREQANSNOFIL = 0x48
@@ -59,17 +43,13 @@ class Ed2kPeerClient(
         private const val OP_CANCELTRANSFER = 0x56
         private const val OP_QUEUERANK = 0x5C
 
-        private const val CONNECT_TIMEOUT_MS = 4_000
-        private const val HANDSHAKE_TIMEOUT_MS = 6_000
-        private const val QUEUE_WAIT_MS = 12_000
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val HANDSHAKE_TIMEOUT_MS = 8_000
+        private const val QUEUE_WAIT_MS = 35_000
         private const val BATCH_TIMEOUT_MS = 60_000
-        private const val MAX_PACKET_SIZE = 8 * 1024 * 1024
+        private const val MAX_PACKET_SIZE = 16 * 1024 * 1024
     }
 
-    /**
-     * Ritorna true solo se il file e' stato scaricato per intero da questo peer.
-     * Su false i dati gia' ricevuti restano nel .part, pronti per un altro peer.
-     */
     fun download(): Boolean {
         if (fileHash.size != 16) return false
         if (fileSize <= 0L) return false
@@ -79,9 +59,17 @@ class Ed2kPeerClient(
             socket.connect(InetSocketAddress(peerIp, peerPort), CONNECT_TIMEOUT_MS)
             socket.soTimeout = 30_000
             socket.tcpNoDelay = true
-        } catch (e: Exception) {
+        } catch (e: ConnectException) {
             closeQuietly(socket)
             onStatus(0L, 0, "Connessione rifiutata da $peerIp:$peerPort")
+            return false
+        } catch (_: SocketTimeoutException) {
+            closeQuietly(socket)
+            onStatus(0L, 0, "Timeout connessione verso $peerIp:$peerPort")
+            return false
+        } catch (e: Exception) {
+            closeQuietly(socket)
+            onStatus(0L, 0, "Connessione fallita ($peerIp:$peerPort): ${e.javaClass.simpleName}")
             return false
         }
 
@@ -98,7 +86,6 @@ class Ed2kPeerClient(
                 return false
             }
 
-            // Identifica il file sulla connessione e chiede lo slot di upload.
             output.write(buildPacket(OP_SETREQFILEID, fileHash))
             output.write(buildPacket(OP_STARTUPLOADREQ, ByteArray(0)))
             output.flush()
@@ -116,8 +103,6 @@ class Ed2kPeerClient(
         }
     }
 
-    // ------------------------------------------------------------------ setup
-
     private fun waitForHello(input: InputStream, output: OutputStream): Boolean {
         val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline && !isCancelled()) {
@@ -131,8 +116,6 @@ class Ed2kPeerClient(
             when (packet.opcode) {
                 OP_HELLOANSWER -> return true
                 OP_HELLO -> {
-                    // Anche il peer sta salutando: senza una HELLOANSWER 
-                    // ci chiude la connessione prima di darci lo slot.
                     output.write(buildHelloAnswer())
                     output.flush()
                 }
@@ -155,13 +138,9 @@ class Ed2kPeerClient(
             when (packet.opcode) {
                 OP_ACCEPTUPLOADREQ -> return true
                 OP_QUEUERANK -> {
-				    val rank = readUInt32(packet.payload, 0)
-				    if (rank > 200L) {
-				        onStatus(0L, 0, "Coda troppo lunga su $peerIp:$peerPort ($rank), cambio fonte")
-				        return false
-				    }
-				    onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
-				}
+                    val rank = readUInt32(packet.payload, 0)
+                    onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
+                }
                 OP_FILESTATUS -> onFileStatus(parseFileStatus(packet.payload))
                 OP_FILEREQANSNOFIL -> {
                     onStatus(0L, 0, "$peerIp:$peerPort non ha piu' il file")
@@ -172,8 +151,6 @@ class Ed2kPeerClient(
         }
         return false
     }
-
-    // --------------------------------------------------------------- trasferimento
 
     private fun transfer(output: OutputStream, input: InputStream, availableParts: BooleanArray?): Boolean {
         val blockCount = ((fileSize + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt()
@@ -210,22 +187,40 @@ class Ed2kPeerClient(
                     if (packet == null) return false
 
                     when (packet.opcode) {
-					    OP_SENDINGPART -> {
-					        val payload = packet.payload
-					        if (payload.size > 24) {
-					            val start = readUInt32(payload, 16)
-					            val actualDataLen = payload.size - 24
-					            if (start < fileSize && actualDataLen > 0) {
-					                val writeLen = minOf(actualDataLen.toLong(), fileSize - start).toInt()
-					                raf.seek(start)
-					                raf.write(payload, 24, writeLen)
-					                downloaded += writeLen
-					                speedWindowBytes += writeLen
-					                markDone(done, start, start + writeLen - 1)
-					                pending--
-					            }
-					        }
-					    }
+                        OP_SENDINGPART -> {
+                            val payload = packet.payload
+                            if (payload.size > 24) {
+                                val start = readUInt32(payload, 16)
+                                val actualDataLen = payload.size - 24
+                                if (start < fileSize && actualDataLen > 0) {
+                                    val writeLen = minOf(actualDataLen.toLong(), fileSize - start).toInt()
+                                    raf.seek(start)
+                                    raf.write(payload, 24, writeLen)
+                                    downloaded += writeLen
+                                    speedWindowBytes += writeLen
+                                    markDone(done, start, start + writeLen - 1)
+                                    pending--
+                                }
+                            }
+                        }
+                        OP_COMPRESSEDPART -> {
+                            // Layout: <hash 16><start 4><compSize 4><compressedData>
+                            val payload = packet.payload
+                            if (payload.size > 24) {
+                                val start = readUInt32(payload, 16)
+                                val compressedSlice = payload.copyOfRange(24, payload.size)
+                                val decompressed = inflate(compressedSlice)
+                                if (decompressed != null && decompressed.isNotEmpty() && start < fileSize) {
+                                    val writeLen = minOf(decompressed.size.toLong(), fileSize - start).toInt()
+                                    raf.seek(start)
+                                    raf.write(decompressed, 0, writeLen)
+                                    downloaded += writeLen
+                                    speedWindowBytes += writeLen
+                                    markDone(done, start, start + writeLen - 1)
+                                    pending--
+                                }
+                            }
+                        }
                         OP_FILEREQANSNOFIL -> return false
                         OP_CANCELTRANSFER -> return false
                     }
@@ -252,7 +247,6 @@ class Ed2kPeerClient(
         return done.all { it }
     }
 
-    /** Prossimo blocco da chiedere: rispetta le parti che il peer dichiara di avere. */
     private fun nextRange(done: BooleanArray, availableParts: BooleanArray?): LongArray? {
         for (index in done.indices) {
             if (done[index]) continue
@@ -263,7 +257,7 @@ class Ed2kPeerClient(
             if (availableParts != null && partIndex < availableParts.size && !availableParts[partIndex]) continue
 
             val partEnd = (partIndex + 1).toLong() * PART_SIZE
-            val end = minOf(start + BLOCK_SIZE, fileSize, partEnd) - 1 // inclusivo
+            val end = minOf(start + BLOCK_SIZE, fileSize, partEnd) - 1
             if (end < start) continue
             return longArrayOf(start, end)
         }
@@ -283,10 +277,6 @@ class Ed2kPeerClient(
         }
     }
 
-    /**
-     * OP_FILESTATUS: <hash 16><count 2><bitmap ((count+7)/8)>
-     * Il bitmap e' MSB-first: la prima parte e' il bit 0x80 del primo byte.
-     */
     private fun parseFileStatus(payload: ByteArray): BooleanArray? {
         if (payload.size < 18) return null
         val count = readUInt16(payload, 16)
@@ -303,67 +293,57 @@ class Ed2kPeerClient(
         return parts
     }
 
-    // ------------------------------------------------------------------ pacchetti
-
     private fun buildHello(): ByteArray {
         val body = ByteArrayOutputStream()
-        body.w8(0x10)                 // Hash length (16 byte)
-        body.write(clientHash)        // Hash del client (16 byte)
-        body.w32(0L)                  // Client ID (0 finché non autenticato)
-        body.w16(clientTcpPort)       // Porta TCP locale dichiarata (4662)
-        body.w32(4L)                  // 4 Tag obbligatori
-
-        // Tag 1: CT_NAME (0x01)
-        val name = "UltimateMule".toByteArray(Charsets.UTF_8)
-        body.w8(0x82)                 // Stringa con short tag
-        body.w8(0x01)                 // CT_NAME
-        body.w16(name.size)
-        body.write(name)
-
-        // Tag 2: CT_VERSION (0x11)
-        body.w8(0x83)                 // Uint32 con short tag
-        body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3CL)               // eDonkey v60
-
-        // Tag 3: CT_PORT (0x0F)
-        body.w8(0x88)                 // Uint16 con short tag
-        body.w8(0x0F)                 // CT_PORT
-        body.w16(clientTcpPort)
-
-        // Tag 4: CT_EMULE_VERSION (0xFB) - Identifica il client come eMule 0.50a moderno
-        body.w8(0x83)                 // Uint32 con short tag
-        body.w8(0xFB.toInt())         // CT_EMULE_VERSION
-        body.w32(0x00640080L)         // Magic version eMule 0.50a
-
-        // 6 BYTE OBBLIGATORI RFC eMule a fine pacchetto
-        body.w32(0L)                  // Server IP (0 = sconosciuto)
-        body.w16(0)                   // Server Port
-
-        return buildPacket(OP_HELLO, body.toByteArray())
-    }
-    /**
-     * OP_HELLOANSWER: <hash 16><ID 4><porta 2><tag count 4><tag set><server IP 4><server porta 2>.
-     * Serve quando e' il peer a salutare per primo: senza risposta la connessione muore.
-     */
-    private fun buildHelloAnswer(): ByteArray {
-        val body = ByteArrayOutputStream()
+        body.w8(0x10)
         body.write(clientHash)
-        body.w32(0L)                  // client ID
+        body.w32(0L)
         body.w16(clientTcpPort)
-        body.w32(2L)                  // numero di tag (uint32)
+        body.w32(4L)
 
-        val name = "UltimateMule-Android".toByteArray(Charsets.UTF_8)
-        body.w8(0x82)                 // string | nome = ID numerico
-        body.w8(0x01)                 // CT_NAME
+        val name = "UltimateMule".toByteArray(Charsets.UTF_8)
+        body.w8(0x82)
+        body.w8(0x01)
         body.w16(name.size)
         body.write(name)
 
         body.w8(0x83)
-        body.w8(0x11)                 // CT_VERSION
-        body.w32(0x3DL)
+        body.w8(0x11)
+        body.w32(0x3CL)
 
-        body.w32(0L)                  // server IP (sconosciuto)
-        body.w16(0)                   // server porta
+        body.w8(0x88)
+        body.w8(0x0F)
+        body.w16(clientTcpPort)
+
+        body.w8(0x83)
+        body.w8(0xFB.toInt())
+        body.w32(0x00640080L)
+
+        body.w32(0L)
+        body.w16(0)
+
+        return buildPacket(OP_HELLO, body.toByteArray())
+    }
+
+    private fun buildHelloAnswer(): ByteArray {
+        val body = ByteArrayOutputStream()
+        body.write(clientHash)
+        body.w32(0L)
+        body.w16(clientTcpPort)
+        body.w32(2L)
+
+        val name = "UltimateMule".toByteArray(Charsets.UTF_8)
+        body.w8(0x82)
+        body.w8(0x01)
+        body.w16(name.size)
+        body.write(name)
+
+        body.w8(0x83)
+        body.w8(0x11)
+        body.w32(0x3CL)
+
+        body.w32(0L)
+        body.w16(0)
         return buildPacket(OP_HELLOANSWER, body.toByteArray())
     }
 
@@ -382,7 +362,7 @@ class Ed2kPeerClient(
     private fun buildPacket(opcode: Int, payload: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(6 + payload.size)
         out.w8(0xE3)
-        out.w32((payload.size + 1).toLong()) // lunghezza = opcode + payload
+        out.w32((payload.size + 1).toLong())
         out.w8(opcode)
         out.write(payload)
         return out.toByteArray()
@@ -397,7 +377,7 @@ class Ed2kPeerClient(
 
         val body = readFully(input, length) ?: return null
 
-        if (protocol == 0xD4) { // payload compresso zlib
+        if (protocol == 0xD4) {
             val plain = inflate(body) ?: return null
             if (plain.isEmpty()) return null
             return Ed2kPacket(plain[0].toInt() and 0xFF, plain.copyOfRange(1, plain.size))
@@ -405,10 +385,8 @@ class Ed2kPeerClient(
         if (protocol == 0xE3 || protocol == 0xC5 || protocol == 0x01) {
             return Ed2kPacket(body[0].toInt() and 0xFF, body.copyOfRange(1, body.size))
         }
-        return null // protocollo sconosciuto: lo stream non e' piu' sincronizzabile
+        return null
     }
-
-    // -------------------------------------------------------------------- util
 
     private fun OutputStream.w8(value: Int) {
         write(value and 0xFF)
