@@ -289,7 +289,7 @@ object KadNodesDat {
     private fun isPlausible(ip: String, udpPort: Int, tcpPort: Int, version: Int): Boolean {
         if (udpPort < 1024 || udpPort > 65535) return false
         if (tcpPort != 0 && (tcpPort < 1024 || tcpPort > 65535)) return false
-        if (version < 1 || version > 10) return false
+        if (version < 1 || version > 30) return false
 
         val parts = ip.split(".")
         if (parts.size != 4) return false
