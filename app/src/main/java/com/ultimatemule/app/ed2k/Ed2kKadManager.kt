@@ -732,7 +732,7 @@ class Ed2kKadManager(private val configDir: File) {
                                     fileSize = fileSize,
                                     partFile = partFile,
                                     clientHash = clientHash,
-                                    clientTcpPort = configuredTcpPort,
+                                    clientTcpPort = 4662,
                                     onStatus = { downloadedBytes, speed, message ->
                                         launch {
                                             stateMutex.withLock {
