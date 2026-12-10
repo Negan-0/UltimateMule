@@ -42,10 +42,10 @@ class Ed2kPeerClient(
         private const val OP_ACCEPTUPLOADREQ = 0x55
         private const val OP_CANCELTRANSFER = 0x56
         private const val OP_QUEUERANK = 0x5C
-
+        private const val OP_QUEUEFULL = 0x5B
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
-        private const val QUEUE_WAIT_MS = 35_000
+        private const val QUEUE_WAIT_MS = 300_000
         private const val BATCH_TIMEOUT_MS = 60_000
         private const val MAX_PACKET_SIZE = 16 * 1024 * 1024
     }
@@ -146,10 +146,14 @@ class Ed2kPeerClient(
                     onStatus(0L, 0, "$peerIp:$peerPort non ha piu' il file")
                     return false
                 }
-                OP_CANCELTRANSFER -> return false
+                OP_QUEUEFULL -> {
+                onStatus(0L, 0, "$peerIp:$peerPort: coda piena")
+                return false
             }
+            OP_CANCELTRANSFER -> return false
         }
-        return false
+    }
+    return false
     }
 
     private fun transfer(output: OutputStream, input: InputStream, availableParts: BooleanArray?): Boolean {
