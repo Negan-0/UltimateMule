@@ -88,7 +88,7 @@ class Ed2kKadManager(private val configDir: File) {
         .build()
 
     companion object {
-        val activeServers = linkedMapOf<String, Ed2kServer>()
+        val activeServers = java.util.concurrent.ConcurrentHashMap<String, Ed2kServer>()
         var activeKadNodesCount: Int = 0
         var isConnected: Boolean = false
 
