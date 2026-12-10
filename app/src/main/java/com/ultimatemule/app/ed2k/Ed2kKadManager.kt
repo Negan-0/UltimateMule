@@ -412,7 +412,7 @@ class Ed2kKadManager(private val configDir: File) {
 							    if (!outFile.exists() || contacts.size >= existingCount) {
 							        outFile.writeBytes(bytes)
 							        totalMergedNodes = contacts.size
-							        onLog("Caricati ${contacts.size} nodi KAD da $url")
+									onLog("Caricati ${contacts.size} nodi KAD da $url")
 							    } else {
 							        onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
 							    }
@@ -685,13 +685,21 @@ class Ed2kKadManager(private val configDir: File) {
                     .distinctBy { "${it.ip}:${it.port}" }
 
                 val validSources = rawSources.filter { peer ->
-                    val parts = peer.ip.split(".")
-                    if (parts.size != 4) false
-                    else {
-                        val first = parts[0].toIntOrNull() ?: 0
-                        first in 1..223 && first != 10 && first != 127 && first != 192
-                    }
-                }
+				    val parts = peer.ip.split(".")
+				    if (parts.size != 4) return@filter false
+				
+				    val a = parts[0].toIntOrNull() ?: return@filter false
+				    val b = parts[1].toIntOrNull() ?: return@filter false
+				
+				    when {
+					    a == 0 || a >= 224 -> false
+				        a == 10 -> false
+				        a == 127 -> false
+				        a == 192 && b == 168 -> false
+				        a == 172 && b in 16..31 -> false
+				        else -> true
+				    }
+				}
 
                 totalFoundSources = validSources.size
 
@@ -709,7 +717,7 @@ class Ed2kKadManager(private val configDir: File) {
                 val initialDownloaded = downloaded
                 val activeStreamClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
                 val stateMutex = kotlinx.coroutines.sync.Mutex()
-                val candidatePeers = validSources.take(4)
+                val candidatePeers = validSources.take(MAX_PEERS_PER_FILE)
 
                 if (candidatePeers.isNotEmpty()) {
                     kotlinx.coroutines.coroutineScope {
@@ -724,7 +732,7 @@ class Ed2kKadManager(private val configDir: File) {
                                     fileSize = fileSize,
                                     partFile = partFile,
                                     clientHash = clientHash,
-                                    clientTcpPort = 4662,
+                                    clientTcpPort = configuredTcpPort,
                                     onStatus = { downloadedBytes, speed, message ->
                                         launch {
                                             stateMutex.withLock {
@@ -757,13 +765,29 @@ class Ed2kKadManager(private val configDir: File) {
                                         selfJob?.isActive != true || completed
                                     }
                                 )
-
+                                update(md4Hash) {
+								    it.copy(
+								        activeSources = totalFoundSources,
+								        statusText = "Connessione peer ${peer.ip}:${peer.port}..."
+								    )
+								}
                                 val ok = peerClient.download()
                                 if (ok) {
                                     stateMutex.withLock {
                                         completed = true
                                     }
+                                    update(md4Hash) {
+								        it.copy(
+								            statusText = "Peer ${peer.ip}:${peer.port} completato"
+								        )
+								    }
                                     this@coroutineScope.coroutineContext[Job]?.cancelChildren()
+                                } else {
+                                	update(md4Hash) {
+								        it.copy(
+								            statusText = "Peer ${peer.ip}:${peer.port} non riuscito / in coda"
+								        )
+								    }
                                 }
                             }
                         }
@@ -788,7 +812,7 @@ class Ed2kKadManager(private val configDir: File) {
                         totalBytes = fileSize,
                         progressPercent = 100,
                         speedKbps = 0,
-                        statusText = "Completato in Incoming",
+						statusText = "Completato in Incoming",
                         completed = true,
                         finalFile = finalFile
                     )
@@ -1091,7 +1115,7 @@ class Ed2kKadManager(private val configDir: File) {
 
     private fun parseServerMetBinary(bytes: ByteArray): List<Ed2kServer> {
         val result = mutableListOf<Ed2kServer>()
-        if (bytes.size < 5) return result
+		if (bytes.size < 5) return result
 
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val header = buf.get().toInt() and 0xFF
