@@ -96,7 +96,7 @@ class Ed2kKadManager(private val configDir: File) {
         private val transferJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
         private val transfersLock = Any()
         private var kadClient: KadClient? = null
-
+        private val kadLock = Any()
         private const val MAX_SERVERS_TO_QUERY = 40
         private const val MAX_PEERS_PER_FILE = 20
         private const val SEARCH_COLLECT_MS = 6_000L
@@ -161,14 +161,16 @@ class Ed2kKadManager(private val configDir: File) {
         }
         
         fun ensureKadStarted(configDir: File, onLog: (String) -> Unit) {
-		    if (kadClient == null || !kadClient!!.isConnected()) {
-		        val kadFile = File(configDir, "nodes.dat")
-		        if (kadFile.exists() && kadFile.length() > 0) {
-		            val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
-		            client.start(kadFile)
-		            activeKadNodesCount = client.contactCount()
-		        }
-		    }
+            synchronized(kadLock) {
+                if (kadClient == null || !kadClient!!.isConnected()) {
+                    val kadFile = File(configDir, "nodes.dat")
+                    if (kadFile.exists() && kadFile.length() > 0) {
+                        val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+                        client.start(kadFile)
+                        activeKadNodesCount = client.contactCount()
+                    }
+                }
+            }
 		}
 
         fun activeTransfers(): List<Ed2kTransfer> =
@@ -351,7 +353,11 @@ class Ed2kKadManager(private val configDir: File) {
         }
 
         if (aliveKeys.isNotEmpty()) {
-            onLog("Ping eD2K: ${aliveKeys.size} server confermati reattivi.")
+            // FIX D14: rimuove i server che NON hanno risposto. Lo facciamo solo se
+            // almeno uno ha risposto, per non svuotare tutto se l'UDP è filtrato.
+            val deadKeys = activeServers.keys.filter { it !in aliveKeys }
+            deadKeys.forEach { activeServers.remove(it) }
+            onLog("Ping eD2K: ${aliveKeys.size} server reattivi, rimossi ${deadKeys.size} server muti.")
         } else {
             onLog("Ping eD2K UDP filtrato dalla rete: mantengo i server verificati.")
         }
@@ -425,7 +431,9 @@ class Ed2kKadManager(private val configDir: File) {
             // Avvio reale del nodo Kad: socket UDP, bootstrap verso i seed di
             // nodes.dat, tabella di routing e manutenzione.
             val kadFile = File(configDir, "nodes.dat")
-            val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+            val client = synchronized(kadLock) {
+                kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+			}
             val seedCount = client.start(if (kadFile.exists()) kadFile else null)
 
             var waitedSeconds = 0
@@ -622,7 +630,19 @@ class Ed2kKadManager(private val configDir: File) {
             )
             return
         }
-
+        if (fileSize <= 0L) {
+            publish(
+                Ed2kTransfer(
+                    md4Hash = md4Hash,
+                    fileName = safeName,
+                    fileSize = 0L,
+                    partFile = partFile,
+                    statusText = "Link eD2K non valido: dimensione del file mancante.",
+                    error = "Dimensione mancante"
+                )
+            )
+            return
+		}
         // Gia' in corso: non si riavvia e non si cancella niente.
         if (transferJobs[md4Hash]?.isActive == true) return
 
@@ -633,7 +653,7 @@ class Ed2kKadManager(private val configDir: File) {
                     fileName = safeName,
                     fileSize = fileSize,
                     partFile = partFile,
-                    downloadedBytes = if (partFile.exists()) partFile.length() else 0L,
+                    downloadedBytes = 0L,
                     totalBytes = fileSize,
                     statusText = "Ricerca fonti su Server eD2K + Nodi KAD..."
                 )
@@ -647,7 +667,9 @@ class Ed2kKadManager(private val configDir: File) {
         val job = engineScope.launch {
             runTransfer(md4Hash, fileSize, partFile, finalFile)
         }
-        transferJobs[md4Hash] = job
+        if (transferJobs.putIfAbsent(md4Hash, job) != null) {
+            job.cancel()
+		}
         job.invokeOnCompletion {
             if (transferJobs[md4Hash] === job) transferJobs.remove(md4Hash)
         }
