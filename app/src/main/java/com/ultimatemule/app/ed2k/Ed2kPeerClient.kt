@@ -87,7 +87,7 @@ class Ed2kPeerClient(
             }
 
             output.write(buildPacket(OP_SETREQFILEID, fileHash))
-            output.write(buildPacket(OP_STARTUPLOADREQ, ByteArray(0)))
+            output.write(buildPacket(OP_STARTUPLOADREQ, fileHash))   // prima: ByteArray(0)
             output.flush()
 
             var availableParts: BooleanArray? = null
@@ -261,8 +261,8 @@ class Ed2kPeerClient(
             if (availableParts != null && partIndex < availableParts.size && !availableParts[partIndex]) continue
 
             val partEnd = (partIndex + 1).toLong() * PART_SIZE
-            val end = minOf(start + BLOCK_SIZE, fileSize, partEnd) - 1
-            if (end < start) continue
+            val end = minOf(start + BLOCK_SIZE, fileSize, partEnd)
+            if (end <= start) continue
             return longArrayOf(start, end)
         }
         return null
