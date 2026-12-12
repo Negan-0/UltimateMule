@@ -162,16 +162,20 @@ class Ed2kKadManager(private val configDir: File) {
         
         fun ensureKadStarted(configDir: File, onLog: (String) -> Unit) {
             synchronized(kadLock) {
+                Ed2kLog.initDir(configDir.parentFile ?: configDir)
                 if (kadClient == null || !kadClient!!.isConnected()) {
                     val kadFile = File(configDir, "nodes.dat")
                     if (kadFile.exists() && kadFile.length() > 0) {
-                        val client = kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
+                        val client = kadClient ?: KadClient(configDir) { msg ->
+                            Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
+                            onLog(msg)
+                        }.also { kadClient = it }
                         client.start(kadFile)
                         activeKadNodesCount = client.contactCount()
                     }
                 }
             }
-		}
+        }
 
         fun activeTransfers(): List<Ed2kTransfer> =
             _transfers.value.filter { !it.completed && it.error == null }
@@ -395,6 +399,7 @@ class Ed2kKadManager(private val configDir: File) {
         withContext(Dispatchers.IO) {
             var totalMergedNodes = 0
             configDir.mkdirs()
+            Ed2kLog.initDir(configDir.parentFile ?: configDir)
 
             for (rawUrl in urls) {
                 val url = rawUrl.trim()
@@ -413,31 +418,36 @@ class Ed2kKadManager(private val configDir: File) {
                             // codice 200 e prima veniva scritto dentro nodes.dat.
                             val contacts = KadNodesDat.parse(bytes)
                             if (contacts.isNotEmpty()) {
-							    val outFile = File(configDir, "nodes.dat")
-							    val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
-							    if (!outFile.exists() || contacts.size >= existingCount) {
-							        outFile.writeBytes(bytes)
-							        totalMergedNodes = contacts.size
-									onLog("Caricati ${contacts.size} nodi KAD da $url")
-							    } else {
-							        onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
-							    }
-							}
-						}
+                                val outFile = File(configDir, "nodes.dat")
+								val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
+                                if (!outFile.exists() || contacts.size >= existingCount) {
+                                    outFile.writeBytes(bytes)
+                                    totalMergedNodes = contacts.size
+                                    onLog("Caricati ${contacts.size} nodi KAD da $url")
+                                } else {
+                                    onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
+                                }
+                            }
+                        }
                     }
                 } catch (_: Exception) {}
             }
 
             // Avvio reale del nodo Kad: socket UDP, bootstrap verso i seed di
             // nodes.dat, tabella di routing e manutenzione.
+            // FIX KAD-3: isConnected() ora conta solo i nodi che hanno RISPOSTO:
+            // l'attesa qui sotto ha finalmente un senso vero.
             val kadFile = File(configDir, "nodes.dat")
             val client = synchronized(kadLock) {
-                kadClient ?: KadClient(configDir, onLog).also { kadClient = it }
-			}
+                kadClient ?: KadClient(configDir) { msg ->
+                    Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
+                    onLog(msg)
+                }.also { kadClient = it }
+            }
             val seedCount = client.start(if (kadFile.exists()) kadFile else null)
 
             var waitedSeconds = 0
-            while (client.contactCount() < 5 && waitedSeconds < 12) {
+            while (!client.isConnected() && waitedSeconds < 12) {
                 delay(1_000)
                 waitedSeconds++
             }
@@ -447,9 +457,9 @@ class Ed2kKadManager(private val configDir: File) {
 
             onLog(
                 if (client.isConnected()) {
-                    "KAD connessa: $activeKadNodesCount nodi in tabella (da $seedCount seed)."
+                    "KAD connessa: ${client.verifiedCount()} nodi verificati su ${activeKadNodesCount} in tabella (da $seedCount seed)."
                 } else {
-                    "KAD: bootstrap incompleto, $activeKadNodesCount nodi (servono almeno 5)."
+                    "KAD: bootstrap non completato, ${client.verifiedCount()} nodi verificati su ${activeKadNodesCount} in tabella (UDP filtrato o seed vecchi)."
                 }
             )
             activeKadNodesCount
@@ -1180,7 +1190,7 @@ class Ed2kKadManager(private val configDir: File) {
                 else if (tagId == 0x88) server.files = v
             }
             4 -> if (buf.remaining() >= 4) buf.float else return false
-            8 -> if (buf.remaining() >= 2) buf.short else return false
+			8 -> if (buf.remaining() >= 2) buf.short else return false
             9 -> if (buf.remaining() >= 1) buf.get() else return false
             else -> return false
         }
@@ -1199,5 +1209,4 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 }
-			
-   
+											
