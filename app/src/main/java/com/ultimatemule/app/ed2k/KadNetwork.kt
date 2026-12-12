@@ -22,7 +22,7 @@ import java.util.zip.InflaterInputStream
 data class KadContact(
     val id: ByteArray,
     val ip: String,
-    val udpPort: Int,
+    var udpPort: Int,
     val tcpPort: Int,
     val version: Int,
     var lastSeen: Long = System.currentTimeMillis(),
@@ -775,7 +775,31 @@ class KadClient(
 
         sendTo(buildPacket(OP_RES, out.array()), ip, sourcePort)
     }
+	
+    private fun handleNodesRes(payload: ByteArray) {
+    val routing = table ?: return
 
+    if (payload.size < 17) return
+
+    val target = payload.copyOfRange(0, 16)
+    val count = payload[16].toInt() and 0xFF
+
+    var offset = 17
+
+    repeat(count) {
+        if (offset + CONTACT_SIZE > payload.size) return@repeat
+
+        val contact = readContact(payload, offset)
+        offset += CONTACT_SIZE
+
+        if (contact != null) {
+            routing.add(contact)
+        }
+    }
+
+    continueLookup(target, routing)
+	}
+	
     /**
      * KADEMLIA2_REQ per il refresh di un bucket: la richiesta e' indirizzata al
      * singolo nodo, quindi il pacchetto va costruito per contatto (contiene il suo ID).
