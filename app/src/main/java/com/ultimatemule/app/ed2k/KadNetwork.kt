@@ -22,6 +22,8 @@ import java.util.zip.InflaterInputStream
 data class KadContact(
     val id: ByteArray,
     val ip: String,
+    // FIX utente 12-12 (era val): markAlive aggiorna la porta UDP del contatto
+    // quando risponde da una porta esterna diversa (NAT/CGNAT, come fa aMule).
     var udpPort: Int,
     val tcpPort: Int,
     val version: Int,
@@ -133,7 +135,14 @@ class KadRoutingTable(private val localId: ByteArray) {
 
     fun size(): Int = synchronized(lock) { buckets.sumOf { it.size } }
 
-    /** Il nodo ha risposto da questo indirizzo: e' vivo, i fallimenti si azzerano. */
+    /**
+     * Il nodo ha risposto da questo indirizzo: e' vivo, i fallimenti si azzerano.
+     * FIX KAD-2: prima si matchava ip E porta; dietro NAT/CGNAT la risposta
+     * arriva da una porta esterna diversa, quindi il nodo vivo non veniva mai
+     * riconosciuto e continuava ad accumulare fallimenti. Ora si matcha prima
+     * ip+porta e poi, se serve, la sola IP, aggiornando la porta del contatto
+     * (e' quello che fa aMule in AddContact2: la porta UDP puo' cambiare).
+     */
     fun markAlive(ip: String, udpPort: Int) {
         synchronized(lock) {
             for (bucket in buckets) {
@@ -355,7 +364,7 @@ class KadClient(
         private const val KAD_VERSION = 0x09
         private const val CONTACT_SIZE = 25
         private const val LOCAL_TCP_PORT = 4662
-        private const val MIN_CONTACTS_CONNECTED = 5
+		private const val MIN_CONTACTS_CONNECTED = 5
 
         /** Quanti contatti chiedere in una KADEMLIA2_REQ di tipo "nodo" (come eMule). */
         private const val KADEMLIA_FIND_NODE = 11
@@ -378,6 +387,9 @@ class KadClient(
         /** Un contatto non risentito da 15 minuti va interrogato con un HELLO. */
         private const val IDLE_PING_MS = 15 * 60 * 1000L
         private const val MAX_PINGS_PER_CYCLE = 5
+
+        /** FIX KAD-7: riprova il ping seed alla stessa porta UDP al piu' ogni 10 minuti. */
+        private const val PEER_SEED_RETRY_MS = 10 * 60 * 1000L
 
         /** Nodi interrogati al primo salto di una ricerca. */
         private const val FIRST_HOP = 8
@@ -410,7 +422,10 @@ class KadClient(
     private val collectors = ConcurrentHashMap<String, SearchCollector>()
 
     private var socket: DatagramSocket? = null
-	private var receiveJob: Job? = null
+
+    /** FIX KAD-7: "ip:portaUDP" -> istante dell'ultimo ping seed a quel peer. */
+    private val peerSeedTried = ConcurrentHashMap<String, Long>()
+    private var receiveJob: Job? = null
     private var maintenanceJob: Job? = null
     private var table: KadRoutingTable? = null
 
@@ -421,7 +436,8 @@ class KadClient(
     var localId: ByteArray = ByteArray(16)
         private set
 
-	private val aliveNodes: MutableSet<String> =
+    /** Nodi che hanno risposto almeno una volta ("ip:portaUDP"): l'unica prova di vita reale. */
+    private val aliveNodes: MutableSet<String> =
         java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     fun verifiedCount(): Int = aliveNodes.size
@@ -430,7 +446,7 @@ class KadClient(
     private fun markNodeAlive(ip: String, udpPort: Int) {
         table?.markAlive(ip, udpPort)
         aliveNodes.add("$ip:$udpPort")
-	}
+    }
 
     /** Richieste in attesa di risposta: indirizzo -> scadenza. */
 
@@ -461,7 +477,36 @@ class KadClient(
     fun contactCount(): Int = table?.size() ?: 0
 
     fun isConnected(): Boolean = aliveNodes.size >= MIN_CONTACTS_CONNECTED
-    
+
+    /**
+     * FIX KAD-7 (seed dai peer live): i nodes.dat pubblici contengono quasi solo
+     * contatti morti (verifica 12-12-2026: 0 risposte su 169 contatti di un file
+     * pure aggiornato il giorno prima), mentre i peer eMule a cui il download e'
+     * gia' connesso in TCP rispondono al bootstrap [E4 01] in pochi secondi
+     * (8 risposte su 19 peer testati). La porta UDP KAD di un peer e' 4672
+     * (default), oppure tcpPort+10 o tcpPort+3. Da chiamare per ogni peer TCP
+     * a cui il download si connette: le risposte 0x09 popolano la tabella come
+     * un normale bootstrap.
+     */
+    fun offerPeerSeed(ip: String, tcpPort: Int) {
+        if (!running) return
+        val now = System.currentTimeMillis()
+        val ports = linkedSetOf(4672, tcpPort + 10, tcpPort + 3).filter { it in 1..65535 }
+        var pinged = 0
+        for (p in ports) {
+            val last = peerSeedTried["$ip:$p"]
+            if (last != null && now - last < PEER_SEED_RETRY_MS) continue
+            peerSeedTried["$ip:$p"] = now
+            sendTo(buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0)), ip, p)
+            pinged++
+        }
+        if (pinged == 0) return
+        if (peerSeedTried.size > 600) {
+            peerSeedTried.entries.removeAll { now - it.value > PEER_SEED_RETRY_MS }
+        }
+        onLog("Kad: ping seed al peer $ip (porte ${ports.joinToString("/")})")
+    }
+
     /**
      * Avvia il nodo: socket UDP, ID persistente, seed da nodes.dat, bootstrap.
      * Ritorna il numero di nodi seed caricati.
@@ -563,8 +608,8 @@ class KadClient(
             lookups.remove(mapKey)
         }
     }
-    
-/** Ricerca delle fonti di un file (hash MD4 a 16 byte). */
+
+    /** Ricerca delle fonti di un file (hash MD4 a 16 byte). */
     suspend fun searchSources(fileHash: ByteArray, timeoutMs: Long = 8_000): List<KadSourceHit> {
         if (fileHash.size != 16) return emptyList()
         val collector = SearchCollector(fileHash)
@@ -591,7 +636,7 @@ class KadClient(
             lookups.remove(mapKey)
         }
     }
-    
+
     private suspend fun waitForAnswers(
         collector: SearchCollector,
         expected: Int,
@@ -646,15 +691,15 @@ class KadClient(
         val sourcePort = packet.port
         if (sourcePort <= 0) return
 
-        // FIX KAD-2: la risposta va matchata per SOLA IP. Dietro NAT/CGNAT la
-        // risposta puo' arrivare da una porta esterna diversa da quella
-        // registrata: matchare anche la porta brucia nodi perfettamente vivi.
+        // FIX KAD-2: la risposta si matcha per SOLA IP: dietro NAT/CGNAT puo'
+        // arrivare da una porta esterna diversa, e matchare anche la porta
+        // brucerebbe nodi perfettamente vivi.
         val matchedKey = pending.entries.firstOrNull { (_, req) ->
-            req.ip == ip
-        }?.key
-        if (matchedKey != null && pending.remove(matchedKey) != null) {
-            markNodeAlive(ip, sourcePort)
-        }
+		    req.ip == ip
+		}?.key
+		if (matchedKey != null && pending.remove(matchedKey) != null) {
+		    markNodeAlive(ip, sourcePort)
+		}
 
         val data = packet.data
         val protocol = data[0].toInt() and 0xFF
@@ -692,17 +737,17 @@ class KadClient(
     private fun handleBootstrapRes(payload: ByteArray, ip: String, sourcePort: Int) {
         val routing = table ?: return
 
-        // layout B (KADEMLIA2 reale): <id 16><tcp 2><ver 1><count 2> (<contact 25>)*
-        // layout A (vecchio):        <count 2> (<contact 25>)*
-        // FIX KAD-4: il layout B va provato PER PRIMO: e' quello che mandano
-        // davvero i nodi moderni; provando prima l'A si rischia di leggere i
-        // primi 2 byte dell'ID del risponditore come "numero contatti".
+        // layout A: <count 2> (<contact 25>)*
+        // layout B: <id 16><tcp 2><ver 1><count 2> (<contact 25>)*
         var headerSize = 0
         var count = 0
         var responderId: ByteArray? = null
         var responderTcp = 0
         var responderVersion = 0
 
+        // FIX KAD-4: il layout B (KADEMLIA2 reale) va provato PER PRIMO: e'
+        // quello che mandano i nodi moderni; provando prima l'A si rischia di
+        // leggere i primi 2 byte dell'ID del risponditore come "numero contatti".
         if (payload.size >= 21) {
             val candidate = readU16(payload, 19)
             if (candidate in 0..1000 && payload.size >= 21 + candidate * CONTACT_SIZE) {
@@ -775,31 +820,7 @@ class KadClient(
 
         sendTo(buildPacket(OP_RES, out.array()), ip, sourcePort)
     }
-	
-    private fun handleNodesRes(payload: ByteArray) {
-    val routing = table ?: return
 
-    if (payload.size < 17) return
-
-    val target = payload.copyOfRange(0, 16)
-    val count = payload[16].toInt() and 0xFF
-
-    var offset = 17
-
-    repeat(count) {
-        if (offset + CONTACT_SIZE > payload.size) return@repeat
-
-        val contact = readContact(payload, offset)
-        offset += CONTACT_SIZE
-
-        if (contact != null) {
-            routing.add(contact)
-        }
-    }
-
-    continueLookup(target, routing)
-	}
-	
     /**
      * KADEMLIA2_REQ per il refresh di un bucket: la richiesta e' indirizzata al
      * singolo nodo, quindi il pacchetto va costruito per contatto (contiene il suo ID).
@@ -888,7 +909,7 @@ class KadClient(
         val target = ByteArray(16).also { refreshRandom.nextBytes(it) }
         val contacts = routing.closestTo(target, REQUESTS_PER_BUCKET)
         if (contacts.isEmpty()) return
-        contacts.forEach { sendTracked(buildFindNodeRequest(target, it.id), it) }
+        contacts.forEach { sendTracked(buildFindNodeRequest(target, it.id), contact = it) }
         registerLookup(target, contacts, LookupKind.NODES)
         onLog("Kad: lookup su ID casuale, ${contacts.size} richieste 0x21")
     }
@@ -948,17 +969,42 @@ class KadClient(
         markNodeAlive(ip, sourcePort) // FIX KAD-3: una risposta e' una prova di vita
     }
 
-    /**
-     * FIX KAD-1: il formato reale di KADEMLIA2_SEARCH_RES (0x3B) e'
-     * <ID mittente 16><chiave cercata 16><count u16><risposte>.
-     * Il vecchio 0x38 non ha l'ID del mittente in testa.
-     * Prima la chiave veniva letta a offset 0 (cioe' l'ID del mittente):
-     * nessun collector matchava e OGNI risposta di ricerca veniva scartata.
-     */
+    private fun handleNodesRes(payload: ByteArray) {
+        val routing = table ?: return
+
+        // <target 16><count 1><contatti 25>*, come KADEMLIA_RES_DEPRECATED in opcodes.h.
+        if (payload.size < 17) return
+        val target = payload.copyOfRange(0, 16)
+        val count = payload[16].toInt() and 0xFF
+        var offset = 17
+        val fresh = ArrayList<KadContact>(count)
+
+        for (i in 0 until count) {
+            if (offset + CONTACT_SIZE > payload.size) break
+            val contact = readContact(payload, offset) ?: break
+            offset += CONTACT_SIZE
+            if (routing.add(contact)) fresh.add(contact)
+        }
+
+        if (fresh.isNotEmpty()) {
+            onLog("Kad: +${fresh.size} contatti dalla risposta 0x29 (totale ${routing.size()})")
+
+            // I nuovi nodi vanno salutati, altrimenti non ci mettono nella loro tabella.
+            val hello = buildHello(OP_HELLO_REQ)
+            fresh.take(3).forEach { sendTracked(hello, it) }
+        }
+
+        // La ricerca non finisce qui: si prosegue verso i nodi piu' vicini al target.
+        continueLookup(target, routing)
+    }
+
     private fun handleSearchRes(payload: ByteArray, ip: String, sourcePort: Int, senderIdPresent: Boolean) {
+        // FIX KAD-1: il formato reale del 0x3B (Kad2) e'
+        // <ID mittente 16><chiave cercata 16><count 2><risposte>: la chiave va
+        // letta a +16, non a 0 (prima si leggeva l'ID del mittente e OGNI
+        // risposta di ricerca veniva scartata). Il vecchio 0x38 non ha l'ID.
         val base = if (senderIdPresent) 16 else 0
         if (payload.size < base + 18) return
-
         val key = payload.copyOfRange(base, base + 16)
         markNodeAlive(ip, sourcePort) // ha risposto: e' vivo, conta come verificato
         val collector = collectors[key.toHex()] ?: return
@@ -1025,7 +1071,7 @@ class KadClient(
             if (shortName) {
                 if (position >= payload.size) return null
                 tagId = payload[position].toInt() and 0xFF
-                position++
+				position++
             } else {
                 if (position + 2 > payload.size) return null
                 val nameLength = readU16(payload, position)
@@ -1051,7 +1097,7 @@ class KadClient(
                     val length = readU16(payload, position)
                     position += 2
                     if (position + length > payload.size) return null
-					if (tagId == TAG_FILENAME) {
+                    if (tagId == TAG_FILENAME) {
                         values.fileName = String(payload, position, length, Charsets.UTF_8)
                     }
                     position += length
@@ -1143,7 +1189,7 @@ class KadClient(
             // 1. chi non ha risposto entro il timeout e' un fallimento; a 3 esce
             sweepTimeouts(routing)
 
-            // 2. keep-alive: HELLO ai contatti che non si sentono da troppo tempo
+            // 2. keep-alive: HELLO ai contatti che non si sentiscono da troppo tempo
             pingIdleContacts(routing)
 
             // 3. refresh dei bucket che hanno gia' contatti
@@ -1223,16 +1269,13 @@ class KadClient(
 	    send(packet, contact)
 	}
 
-    /**
-     * Controlla le richieste scadute, marca i fallimenti e rimuove i nodi morti.
-     * FIX KAD-2 (burn): se negli ultimi 30 s non e' arrivato NESSUN pacchetto
-     * (UDP filtrato dal carrier, o Doze ha congelato l'app), le scadenze si
-     * rimandano: non si brucia l'intera tabella per un problema nostro.
-     */
+    /** Controlla le richieste scadute, marca i fallimenti e rimuove i nodi morti. */
     private fun sweepTimeouts(routing: KadRoutingTable) {
-        val now = System.currentTimeMillis()
-
+        // FIX KAD-2 (burn): se negli ultimi 30 s non e' arrivato NESSUN pacchetto
+        // (UDP filtrato dal carrier, o Doze ha congelato l'app), le scadenze si
+        // rimandano: non si brucia l'intera tabella per un problema nostro.
         if (rxCounts.isEmpty()) {
+            val now = System.currentTimeMillis()
             val iterator = pending.entries.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next()
@@ -1242,29 +1285,29 @@ class KadClient(
             }
             return
         }
-
-        var failed = 0
-
-        val iterator = pending.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.value.deadline > now) continue
-            iterator.remove()
-
-            routing.markFailure(entry.value.ip, entry.value.udpPort)
-            failed++
-        }
-
-        if (failed == 0) return
-
-        val dead = routing.contactsToPurge(MAX_FAILURES)
-        dead.forEach { routing.remove(it.id) }
-
-        onLog(
-            "Kad: $failed richieste senza risposta" +
-                if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
-        )
-    }
+	    val now = System.currentTimeMillis()
+	    var failed = 0
+	
+	    val iterator = pending.entries.iterator()
+	    while (iterator.hasNext()) {
+	        val entry = iterator.next()
+	        if (entry.value.deadline > now) continue
+	        iterator.remove()
+	
+	        routing.markFailure(entry.value.ip, entry.value.udpPort)
+	        failed++
+	    }
+	
+	    if (failed == 0) return
+	
+	    val dead = routing.contactsToPurge(MAX_FAILURES)
+	    dead.forEach { routing.remove(it.id) }
+	
+	    onLog(
+	        "Kad: $failed richieste senza risposta" +
+	            if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
+	    )
+	}
 
     /** HELLO ai contatti che non si fanno sentire da troppo tempo. */
     private fun pingIdleContacts(routing: KadRoutingTable) {
@@ -1297,7 +1340,7 @@ class KadClient(
         val lookup = lookups[key] ?: return
 
         val expired = System.currentTimeMillis() - lookup.startedAt > LOOKUP_TTL_MS
-        if (expired || lookup.hops >= MAX_LOOKUP_HOPS || lookup.requests >= MAX_LOOKUP_REQUESTS) {
+		if (expired || lookup.hops >= MAX_LOOKUP_HOPS || lookup.requests >= MAX_LOOKUP_REQUESTS) {
             lookups.remove(key)
             return
         }
@@ -1387,7 +1430,7 @@ class KadClient(
     }
 
     private fun readU32(bytes: ByteArray, offset: Int): Long {
-        if (offset + 4 > bytes.size) return 0
+        if (offset + 4 > bytes.size) return 0L
         return (bytes[offset].toLong() and 0xFF) or
             ((bytes[offset + 1].toLong() and 0xFF) shl 8) or
             ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
