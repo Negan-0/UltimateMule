@@ -97,6 +97,15 @@ class Ed2kKadManager(private val configDir: File) {
         private val transfersLock = Any()
         private var kadClient: KadClient? = null
         private val kadLock = Any()
+
+        /**
+         * FIX KAD-7: offre un peer TCP del download (gia' connesso e vivo) come
+         * possibile seed KAD. I nodi dei nodes.dat pubblici sono quasi tutti
+         * morti; i peer da cui scarichiamo sono nodi KAD veri e rispondono.
+         */
+        fun offerPeerSeed(ip: String, tcpPort: Int) {
+            kadClient?.offerPeerSeed(ip, tcpPort)
+        }
         private const val MAX_SERVERS_TO_QUERY = 40
         private const val MAX_PEERS_PER_FILE = 20
         private const val SEARCH_COLLECT_MS = 6_000L
@@ -159,10 +168,10 @@ class Ed2kKadManager(private val configDir: File) {
                 _transfers.value = current.toMutableList().also { it[index] = transform(it[index]) }
             }
         }
-        
+
         fun ensureKadStarted(configDir: File, onLog: (String) -> Unit) {
+            Ed2kLog.initDir(configDir.parentFile ?: configDir)
             synchronized(kadLock) {
-                Ed2kLog.initDir(configDir.parentFile ?: configDir)
                 if (kadClient == null || !kadClient!!.isConnected()) {
                     val kadFile = File(configDir, "nodes.dat")
                     if (kadFile.exists() && kadFile.length() > 0) {
@@ -175,7 +184,7 @@ class Ed2kKadManager(private val configDir: File) {
                     }
                 }
             }
-        }
+		}
 
         fun activeTransfers(): List<Ed2kTransfer> =
             _transfers.value.filter { !it.completed && it.error == null }
@@ -403,7 +412,7 @@ class Ed2kKadManager(private val configDir: File) {
 
             for (rawUrl in urls) {
                 val url = rawUrl.trim()
-                if (url.isEmpty()) continue
+				if (url.isEmpty()) continue
                 try {
                     val request = Request.Builder()
                         .url(url)
@@ -418,34 +427,34 @@ class Ed2kKadManager(private val configDir: File) {
                             // codice 200 e prima veniva scritto dentro nodes.dat.
                             val contacts = KadNodesDat.parse(bytes)
                             if (contacts.isNotEmpty()) {
-                                val outFile = File(configDir, "nodes.dat")
-								val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
-                                if (!outFile.exists() || contacts.size >= existingCount) {
-                                    outFile.writeBytes(bytes)
-                                    totalMergedNodes = contacts.size
-                                    onLog("Caricati ${contacts.size} nodi KAD da $url")
-                                } else {
-                                    onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
-                                }
-                            }
-                        }
+							    val outFile = File(configDir, "nodes.dat")
+							    val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
+							    if (!outFile.exists() || contacts.size >= existingCount) {
+							        outFile.writeBytes(bytes)
+							        totalMergedNodes = contacts.size
+									onLog("Caricati ${contacts.size} nodi KAD da $url")
+							    } else {
+							        onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
+							    }
+							}
+						}
                     }
                 } catch (_: Exception) {}
             }
 
             // Avvio reale del nodo Kad: socket UDP, bootstrap verso i seed di
             // nodes.dat, tabella di routing e manutenzione.
-            // FIX KAD-3: isConnected() ora conta solo i nodi che hanno RISPOSTO:
-            // l'attesa qui sotto ha finalmente un senso vero.
             val kadFile = File(configDir, "nodes.dat")
             val client = synchronized(kadLock) {
                 kadClient ?: KadClient(configDir) { msg ->
                     Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
                     onLog(msg)
                 }.also { kadClient = it }
-            }
+			}
             val seedCount = client.start(if (kadFile.exists()) kadFile else null)
 
+            // FIX KAD-3: isConnected() ora conta solo i nodi che hanno RISPOSTO:
+            // l'attesa qui sotto ha finalmente un senso vero.
             var waitedSeconds = 0
             while (!client.isConnected() && waitedSeconds < 12) {
                 delay(1_000)
@@ -739,14 +748,11 @@ class Ed2kKadManager(private val configDir: File) {
                 val candidatePeers = validSources.take(MAX_PEERS_PER_FILE)
                 if (candidatePeers.isNotEmpty()) {
                     kotlinx.coroutines.coroutineScope {
-                        val scopeJob = this@coroutineScope.coroutineContext[Job]
-                        val activeStreamClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
                         val stateMutex = kotlinx.coroutines.sync.Mutex()
 
                         val peerJobs = candidatePeers.map { peer ->
                             launch {
                                 if (selfJob?.isActive != true || completed) return@launch
-                                val myJob = coroutineContext[Job]
 
                                 val peerClient = Ed2kPeerClient(
                                     peerIp = peer.ip,
@@ -759,14 +765,10 @@ class Ed2kKadManager(private val configDir: File) {
                                     onStatus = { downloadedBytes, speed, message ->
                                         launch {
                                             stateMutex.withLock {
-                                                // FIX D11: il primo peer che riceve dati vince,
-                                                // e cancella i job dei PEER FRATELLI (prima puntava
-                                                // ai job sbagliati e tutti scrivevano sullo stesso .part)
-                                                if (downloadedBytes > 0 && activeStreamClaimed.compareAndSet(false, true)) {
-                                                    scopeJob?.children?.forEach { sibling ->
-                                                        if (sibling !== myJob) sibling.cancel()
-                                                    }
-                                                }
+                                                // FIX D17: con la mappa blocchi condivisa ogni peer
+                                                // scarica blocchi DIVERSI e riporta l'avanzamento
+                                                // globale del file: i fratelli NON si cancellano
+                                                // piu' (era D11, che riduceva tutto a UNA fonte).
                                                 downloaded = maxOf(downloaded, downloadedBytes)
                                                 val percent = if (fileSize > 0) {
                                                     ((downloaded * 100) / fileSize).toInt().coerceIn(0, 100)
@@ -788,6 +790,9 @@ class Ed2kKadManager(private val configDir: File) {
                                         selfJob?.isActive != true || completed
                                     }
                                 )
+                                // FIX KAD-7: ogni peer TCP a cui ci connettiamo e' anche
+                                // un potenziale nodo KAD: lo si pinga come seed.
+                                offerPeerSeed(peer.ip, peer.port)
                                 update(md4Hash) {
                                     it.copy(statusText = "Connessione peer ${peer.ip}:${peer.port}...")
                                 }
@@ -815,10 +820,14 @@ class Ed2kKadManager(private val configDir: File) {
             }
 
             if (completed) {
+                // FIX D17: resetta la mappa blocchi condivisa, altrimenti un
+                // ri-download dello stesso file nella stessa sessione risulterebbe
+                // "gia' completo" con il file vuoto.
+                Ed2kSharedBlocks.forget(md4Hash.uppercase())
                 // FIX D20: il file si dichiara completo SOLO quando il peer ha davvero
                 // scaricato tutto (ok = done.all). Niente più "Completato" con file di zeri.
                 if (finalFile.exists()) finalFile.delete()
-                val renamed = partFile.renameTo(finalFile)
+				val renamed = partFile.renameTo(finalFile)
                 update(md4Hash) {
                     if (renamed && finalFile.exists()) {
                         it.copy(
@@ -1179,7 +1188,7 @@ class Ed2kKadManager(private val configDir: File) {
                 if (buf.remaining() < strLen) return false
                 val strBytes = ByteArray(strLen)
                 buf.get(strBytes)
-                val value = String(strBytes, Charsets.UTF_8)
+				val value = String(strBytes, Charsets.UTF_8)
                 if (tagId == 0x01) server.name = value
                 else if (tagId == 0x0B) server.description = value
             }
@@ -1190,7 +1199,7 @@ class Ed2kKadManager(private val configDir: File) {
                 else if (tagId == 0x88) server.files = v
             }
             4 -> if (buf.remaining() >= 4) buf.float else return false
-			8 -> if (buf.remaining() >= 2) buf.short else return false
+            8 -> if (buf.remaining() >= 2) buf.short else return false
             9 -> if (buf.remaining() >= 1) buf.get() else return false
             else -> return false
         }
@@ -1209,4 +1218,3 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 }
-											
