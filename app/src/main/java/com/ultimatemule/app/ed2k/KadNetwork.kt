@@ -400,6 +400,17 @@ class KadClient(
     var localId: ByteArray = ByteArray(16)
         private set
 
+	private val aliveNodes: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    fun verifiedCount(): Int = aliveNodes.size
+
+    /** Una risposta da questo nodo prova che e' vivo: aggiorna tabella e conteggio. */
+    private fun markNodeAlive(ip: String, udpPort: Int) {
+        table?.markAlive(ip, udpPort)
+        aliveNodes.add("$ip:$udpPort")
+	}
+
     /** Richieste in attesa di risposta: indirizzo -> scadenza. */
 
 
