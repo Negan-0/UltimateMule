@@ -6,10 +6,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Log di debug del download eD2K, scritto in un file di testo normale
- * cosi' lo puoi aprire e copiare con un file manager qualsiasi,
- * senza Android Studio. Il file viene creato accanto ai .part,
- * dentro la cartella Temp di UltimateMule, e si chiama ed2k_debug.log.
+ * Log di debug eD2K/KAD su file di testo normale, leggibile con un
+ * file manager qualsiasi (niente Android Studio).
+ * Tutto finisce in UNICO file nella RADICE di UltimateMule:
+ *   /storage/emulated/0/UltimateMule/ed2k_debug.log
+ * (se hai cambiato la cartella base nelle impostazioni, e' li').
+ * Si azzera da solo se supera 2 MB.
  */
 object Ed2kLog {
 
@@ -20,13 +22,18 @@ object Ed2kLog {
     private val lock = Any()
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
-    /** Chiamato da Ed2kPeerClient: ricava la cartella dal file .part. */
+    /** Chiamato da Ed2kPeerClient: da Temp/<nome>.part risale alla radice. */
     fun init(partFile: File) {
+        val base = partFile.parentFile?.parentFile ?: partFile.parentFile ?: return
+        initDir(base)
+    }
+
+    /** Chiamato da Ed2kKadManager/KadClient: da Config risale alla radice. */
+    fun initDir(dir: File) {
         if (logFile != null) return
         synchronized(lock) {
             if (logFile != null) return
             try {
-                val dir = partFile.parentFile ?: return
                 if (!dir.exists()) dir.mkdirs()
                 logFile = File(dir, "ed2k_debug.log")
                 logFile?.appendText("---- nuovo avvio UltimateMule ----\n")
