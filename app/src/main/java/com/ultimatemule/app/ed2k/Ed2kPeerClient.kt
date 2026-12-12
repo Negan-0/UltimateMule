@@ -11,6 +11,103 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.zip.Inflater
 
+/**
+ * FIX D17: stato di avanzamento CONDIVISO fra tutti i peer che scaricano lo
+ * stesso file. Prima ogni Ed2kPeerClient aveva il suo array "done" privato e
+ * scaricava l'INTERO file per conto suo (10 fonti = 10 volte gli stessi
+ * byte), e il vecchio fix D11 riduceva tutto a UNA sola fonte. Ora ogni peer
+ * reclama i blocchi ancora liberi: la velocita' e' la somma delle fonti.
+ */
+object Ed2kSharedBlocks {
+
+    private class FileState(val blockCount: Int) {
+        val done = BooleanArray(blockCount)
+        /** indice del blocco -> set di peerId che lo stanno scaricando */
+        val inflight = HashMap<Int, HashSet<String>>()
+    }
+
+    private val files = java.util.concurrent.ConcurrentHashMap<String, FileState>()
+
+    /**
+     * Reclama fino a [want] blocchi ancora da scaricare, non completati e non
+     * gia' in scarico su un ALTRO peer, e che il chiamante puo' scaricare.
+     * I blocchi tornano disponibili con [release] quando il peer esce.
+     */
+    fun acquire(fileKey: String, blockCount: Int, peerId: String, want: Int,
+                allowed: (Int) -> Boolean): List<Int> {
+        synchronized(files) {
+            val st = files.getOrPut(fileKey) { FileState(blockCount) }
+            val picked = ArrayList<Int>(want)
+            for (i in 0 until st.done.size) {
+                if (picked.size >= want) break
+                if (st.done[i] || !allowed(i)) continue
+                val owners = st.inflight[i]
+                if (owners != null && !owners.contains(peerId)) continue
+                if (owners == null) st.inflight[i] = hashSetOf(peerId)
+                else owners.add(peerId)
+                picked.add(i)
+            }
+            return picked
+        }
+    }
+
+    /** Il blocco e' arrivato fino all'ultimo byte: completato, non piu' in scarico. */
+    fun complete(fileKey: String, block: Int) {
+        synchronized(files) {
+            val st = files[fileKey] ?: return
+            if (block in 0 until st.done.size) {
+                st.done[block] = true
+                st.inflight.remove(block)
+            }
+        }
+    }
+
+    /** Rilascia tutti i blocchi ancora in scarico per questo peer (peer uscito). */
+    fun release(fileKey: String, peerId: String) {
+        synchronized(files) {
+            val st = files[fileKey] ?: return
+            val iter = st.inflight.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                entry.value.remove(peerId)
+                if (entry.value.isEmpty()) iter.remove()
+            }
+        }
+    }
+
+    fun isComplete(fileKey: String): Boolean {
+        synchronized(files) {
+            return files[fileKey]?.done?.all { it } == true
+        }
+    }
+
+    fun remaining(fileKey: String): Int {
+        synchronized(files) {
+            val st = files[fileKey] ?: return 0
+            return st.done.count { !it }
+        }
+    }
+
+    /** Byte complessivi del file gia' completati da tutti i peer (avanzamento). */
+    fun completedBytes(fileKey: String, blockSize: Long, fileSize: Long): Long {
+        synchronized(files) {
+            val st = files[fileKey] ?: return 0
+            var bytes = 0L
+            for (i in 0 until st.done.size) {
+                if (st.done[i]) {
+                    bytes += minOf((i + 1).toLong() * blockSize, fileSize) - i * blockSize
+                }
+            }
+            return bytes
+        }
+    }
+
+    /** Azzera lo stato del file: chiamato quando il download e' completato. */
+    fun forget(fileKey: String) {
+        files.remove(fileKey)
+    }
+}
+
 class Ed2kPeerClient(
     private val peerIp: String,
     private val peerPort: Int,
@@ -24,6 +121,9 @@ class Ed2kPeerClient(
 ) {
 
     private class Ed2kPacket(val opcode: Int, val payload: ByteArray)
+
+    /** FIX D17: chi sono io nella mappa blocchi condivisa (ip:porta/istanza). */
+    private val peerId = "$peerIp:$peerPort/" + Integer.toHexString(System.identityHashCode(this))
 
     companion object {
         const val PART_SIZE = 9_728_000L
@@ -43,6 +143,10 @@ class Ed2kPeerClient(
         private const val OP_CANCELTRANSFER = 0x56
         private const val OP_QUEUERANK = 0x5C
         private const val OP_QUEUEFULL = 0x5B
+
+        // FIX D15: OP_QUEUERANKING (0x60, protocollo eMule esteso): rank a 16 bit,
+        // diverso dal vecchio OP_QUEUERANK (0x5C) a 32 bit.
+        private const val OP_QUEUERANKING = 0x60
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
         private const val QUEUE_WAIT_MS = 300_000
@@ -161,11 +265,26 @@ class Ed2kPeerClient(
                     onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
                     Ed2kLog.log("In coda su $peerIp:$peerPort (posizione $rank)")
                 }
+                OP_QUEUERANKING -> {
+                    // FIX D15: eMule esteso (0xC5 0x60), rank a 16 bit. Prima questi
+                    // pacchetti finivano in "Attesa slot: ignorato opcode=0x60" e la
+                    // posizione reale in coda restava invisibile.
+                    val rank = readUInt16(packet.payload, 0)
+                    onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
+                    Ed2kLog.log("In coda su $peerIp:$peerPort (posizione $rank, eMule esteso)")
+                }
                 OP_FILESTATUS -> {
                     val parts = parseFileStatus(packet.payload)
                     onFileStatus(parts)
-                    Ed2kLog.log("FileStatus ricevuto: parti=" +
-                        (parts?.joinToString("") { if (it) "1" else "0" } ?: "non valide"))
+                    // FIX D16: un peer col file COMPLETO manda count=0 SENZA bitmap
+                    // (aMule, ClientTCPSocket.cpp:1092): non e' un errore, significa
+                    // "ho tutte le parti". Il null resta corretto: non si salta nulla.
+                    val count = if (packet.payload.size >= 18) readUInt16(packet.payload, 16) else 0
+                    Ed2kLog.log("FileStatus ricevuto: " + when {
+                        parts != null -> "parti=" + parts.joinToString("") { if (it) "1" else "0" }
+                        count == 0 -> "file completo sul peer (count=0, nessuna bitmap)"
+                        else -> "bitmap non valida"
+                    })
                 }
                 OP_FILEREQANSNOFIL -> {
                     onStatus(0L, 0, "$peerIp:$peerPort non ha piu' il file")
@@ -192,7 +311,11 @@ class Ed2kPeerClient(
         val blockCount = ((fileSize + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt()
         if (blockCount <= 0) return false
 
-        val done = BooleanArray(blockCount)
+        // FIX D17: lo stato dei blocchi e' CONDIVISO fra tutti i peer del file
+        // (Ed2kSharedBlocks): ognuno reclama blocchi liberi, nessuno scarica due
+        // volte gli stessi byte. Prima ogni peer aveva il suo array "done"
+        // privato e scaricava l'INTERO file per conto suo.
+        val fileKey = Ed2kLog.hex(fileHash)
         var downloaded = 0L
         var speedWindowStart = System.currentTimeMillis()
         var speedWindowBytes = 0L
@@ -200,139 +323,145 @@ class Ed2kPeerClient(
         RandomAccessFile(partFile, "rw").use { raf ->
             if (raf.length() < fileSize) raf.setLength(fileSize)
 
-            while (!isCancelled()) {
-                // Fino a 3 blocchi DIVERSI (nextRange ora parte da scanFrom).
-                // ATTENZIONE: eMule/aMule spezzano ogni blocco in molti pacchetti
-                // piccoli (~10 KB), quindi il batch e' completo quando sono arrivati
-                // tutti i BYTE richiesti, non un pacchetto per blocco.
-                val batch = ArrayList<LongArray>(BLOCKS_PER_REQUEST)
-                var scanFrom = 0
-                while (batch.size < BLOCKS_PER_REQUEST) {
-                    val range = nextRange(done, availableParts, scanFrom) ?: break
-                    batch.add(range)
-                    scanFrom = ((range[0] / BLOCK_SIZE) + 1L).toInt()
-                }
-                if (batch.isEmpty()) break
-
-                val expected = batch.sumOf { it[1] - it[0] }
-                var received = 0L
-                Ed2kLog.log("Richiedo ${batch.size} blocchi ($expected B) a $peerIp:$peerPort: " +
-                    batch.joinToString(", ") { "${it[0]}-${it[1]}" })
-
-                output.write(buildRequestParts(batch))
-                output.flush()
-
-                val batchDeadline = System.currentTimeMillis() + BATCH_TIMEOUT_MS
-                while (received < expected && System.currentTimeMillis() < batchDeadline && !isCancelled()) {
-                    val packet = try {
-                        readPacket(input)
-                    } catch (_: SocketTimeoutException) {
+            try {
+                while (!isCancelled()) {
+                    // Fino a 3 blocchi liberi reclamo dalla mappa condivisa: quelli
+                    // gia' completati da altri peer, o in scarico su un altro peer,
+                    // non si richiedono. ATTENZIONE: eMule/aMule spezzano ogni blocco
+                    // in molti pacchetti piccoli (~10 KB), quindi il batch e'
+                    // completo quando sono arrivati tutti i BYTE richiesti.
+                    val blocks = Ed2kSharedBlocks.acquire(
+                        fileKey, blockCount, peerId, BLOCKS_PER_REQUEST
+                    ) { blockIdx ->
+                        val partIndex = ((blockIdx * BLOCK_SIZE) / PART_SIZE).toInt()
+                        availableParts == null || partIndex >= availableParts.size || availableParts[partIndex]
+                    }
+                    if (blocks.isEmpty()) {
+                        if (Ed2kSharedBlocks.isComplete(fileKey)) return true
+                        // Tutti i blocchi rimanenti sono in scarico su altri peer:
+                        // aspetta (la mappa si sblocca appena ne finisce uno).
+                        Thread.sleep(1000)
                         continue
                     }
-                    if (packet == null) return false
-
-                    when (packet.opcode) {
-                        OP_SENDINGPART -> {
-                            // Layout: <hash 16><start 4><end 4><dati>
-                            val payload = packet.payload
-                            if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
-                                val start = readUInt32(payload, 16)
-                                val actualDataLen = payload.size - 24
-                                if (start < fileSize && actualDataLen > 0) {
-                                    val writeLen = minOf(actualDataLen.toLong(), fileSize - start).toInt()
-                                    raf.seek(start)
-                                    raf.write(payload, 24, writeLen)
-                                    downloaded += writeLen
-                                    speedWindowBytes += writeLen
-                                    received += writeLen
-                                    markDone(done, start, start + writeLen - 1)
-                                }
-                            }
-                        }
-                        OP_COMPRESSEDPART -> {
-                            // Layout: <hash 16><start 4><dim. originale 4><dati compressi>
-                            val payload = packet.payload
-                            if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
-                                val start = readUInt32(payload, 16)
-                                val compressedSlice = payload.copyOfRange(24, payload.size)
-                                val decompressed = inflate(compressedSlice)
-                                if (decompressed != null && decompressed.isNotEmpty() && start < fileSize) {
-                                    val writeLen = minOf(decompressed.size.toLong(), fileSize - start).toInt()
-                                    raf.seek(start)
-                                    raf.write(decompressed, 0, writeLen)
-                                    downloaded += writeLen
-                                    speedWindowBytes += writeLen
-                                    received += writeLen
-                                    markDone(done, start, start + writeLen - 1)
-                                }
-                            }
-                        }
-                        OP_QUEUERANK -> Ed2kLog.log(
-                            "Rimesso in coda durante il transfer (rank=${readUInt32(packet.payload, 0)})")
-                        OP_FILEREQANSNOFIL -> {
-                            Ed2kLog.log("FILEREQANSNOFIL durante il transfer")
-                            return false
-                        }
-                        OP_CANCELTRANSFER -> {
-                            Ed2kLog.log("CANCELTRANSFER durante il transfer")
-                            return false
-                        }
-                        else -> Ed2kLog.log("Transfer: ignorato opcode=0x" + Integer.toHexString(packet.opcode))
+                    val batch = blocks.map { block ->
+                        val start = block * BLOCK_SIZE
+                        longArrayOf(start, minOf(start + BLOCK_SIZE, fileSize))
                     }
 
-                    val now = System.currentTimeMillis()
-                    val elapsed = now - speedWindowStart
-                    if (elapsed >= 1000) {
-                        val speed = ((speedWindowBytes * 1000) / elapsed / 1024).toInt()
-                        speedWindowStart = now
-                        speedWindowBytes = 0L
-                        onStatus(downloaded, speed, "Download da $peerIp:$peerPort")
+                    val expected = batch.sumOf { it[1] - it[0] }
+                    var received = 0L
+                    Ed2kLog.log("Richiedo ${batch.size} blocchi ($expected B) a $peerIp:$peerPort: " +
+                        batch.joinToString(", ") { "${it[0]}-${it[1]}" })
+
+                    output.write(buildRequestParts(batch))
+                    output.flush()
+
+                    val batchDeadline = System.currentTimeMillis() + BATCH_TIMEOUT_MS
+                    while (received < expected && System.currentTimeMillis() < batchDeadline && !isCancelled()) {
+                        val packet = try {
+                            readPacket(input)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        }
+                        if (packet == null) return false
+
+                        when (packet.opcode) {
+                            OP_SENDINGPART -> {
+                                // Layout: <hash 16><start 4><end 4><dati>
+                                val payload = packet.payload
+                                if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
+                                    val start = readUInt32(payload, 16)
+                                    val actualDataLen = payload.size - 24
+                                    if (start < fileSize && actualDataLen > 0) {
+                                        val writeLen = minOf(actualDataLen.toLong(), fileSize - start).toInt()
+                                        raf.seek(start)
+                                        raf.write(payload, 24, writeLen)
+                                        downloaded += writeLen
+                                        speedWindowBytes += writeLen
+                                        received += writeLen
+                                        markDone(fileKey, start, start + writeLen - 1)
+                                    }
+                                }
+                            }
+                            OP_COMPRESSEDPART -> {
+                                // Layout: <hash 16><start 4><dim. originale 4><dati compressi>
+                                val payload = packet.payload
+                                if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
+                                    val start = readUInt32(payload, 16)
+                                    val compressedSlice = payload.copyOfRange(24, payload.size)
+                                    val decompressed = inflate(compressedSlice)
+                                    if (decompressed != null && decompressed.isNotEmpty() && start < fileSize) {
+                                        val writeLen = minOf(decompressed.size.toLong(), fileSize - start).toInt()
+                                        raf.seek(start)
+                                        raf.write(decompressed, 0, writeLen)
+                                        downloaded += writeLen
+                                        speedWindowBytes += writeLen
+                                        received += writeLen
+                                        markDone(fileKey, start, start + writeLen - 1)
+                                    }
+                                }
+                            }
+                            OP_QUEUERANK -> Ed2kLog.log(
+                                "Rimesso in coda durante il transfer (rank=${readUInt32(packet.payload, 0)})")
+                            OP_QUEUERANKING -> Ed2kLog.log(
+                                // FIX D15: eMule esteso, rank a 16 bit
+                                "Rimesso in coda durante il transfer (rank=${readUInt16(packet.payload, 0)}, eMule esteso)")
+                            OP_FILEREQANSNOFIL -> {
+                                Ed2kLog.log("FILEREQANSNOFIL durante il transfer")
+                                return false
+                            }
+                            OP_CANCELTRANSFER -> {
+                                Ed2kLog.log("CANCELTRANSFER durante il transfer")
+                                return false
+                            }
+                            else -> Ed2kLog.log("Transfer: ignorato opcode=0x" + Integer.toHexString(packet.opcode))
+                        }
+
+                        val now = System.currentTimeMillis()
+                        val elapsed = now - speedWindowStart
+                        if (elapsed >= 1000) {
+                            val speed = ((speedWindowBytes * 1000) / elapsed / 1024).toInt()
+                            speedWindowStart = now
+                            speedWindowBytes = 0L
+                            // FIX D17: si riporta l'avanzamento GLOBALE del file (byte
+                            // completati da TUTTI i peer), non solo di questo peer.
+                            onStatus(
+                                Ed2kSharedBlocks.completedBytes(fileKey, BLOCK_SIZE, fileSize),
+                                speed, "Download da $peerIp:$peerPort")
+                        }
+                    }
+
+                    if (received < expected) {
+                        Ed2kLog.log("Timeout batch: ricevuti $received byte su $expected da $peerIp:$peerPort")
+                        return false
                     }
                 }
 
-                if (received < expected) {
-                    Ed2kLog.log("Timeout batch: ricevuti $received byte su $expected da $peerIp:$peerPort")
-                    return false
+                try {
+                    raf.fd.sync()
+                } catch (_: Exception) {
                 }
-            }
-
-            try {
-                raf.fd.sync()
-            } catch (_: Exception) {
+            } finally {
+                // FIX D17: qualunque sia l'uscita, i blocchi che detenevo tornano
+                // disponibili per gli altri peer.
+                Ed2kSharedBlocks.release(fileKey, peerId)
             }
         }
 
-        val completed = done.count { it }
-        Ed2kLog.log("Transfer terminato: blocchi $completed/${done.size} completi")
-        return done.all { it }
+        val remainingBlocks = Ed2kSharedBlocks.remaining(fileKey)
+        Ed2kLog.log("Transfer terminato: ${blockCount - remainingBlocks}/$blockCount blocchi completi nel file " +
+            "(contributo di questo peer: $downloaded B)")
+        return remainingBlocks == 0
     }
 
-    private fun nextRange(done: BooleanArray, availableParts: BooleanArray?, fromIndex: Int): LongArray? {
-        for (index in fromIndex.coerceAtLeast(0) until done.size) {
-            if (done[index]) continue
-            val start = index.toLong() * BLOCK_SIZE
-            if (start >= fileSize) continue
-
-            // Salta solo le parti che il peer HA DICHIARATO di non avere.
-            // Il blocco NON va piu' spezzato al confine tra due parti (9,72 MB):
-            // la seconda meta' del blocco a cavallo non veniva mai richiesta
-            // e il download restava bloccato per sempre.
-            val partIndex = (start / PART_SIZE).toInt()
-            if (availableParts != null && partIndex < availableParts.size && !availableParts[partIndex]) continue
-
-            val end = minOf(start + BLOCK_SIZE, fileSize)
-            if (end <= start) continue
-            return longArrayOf(start, end)
-        }
-        return null
-    }
-
-    private fun markDone(done: BooleanArray, start: Long, endInclusive: Long) {
+    /** FIX D17: marca completati, nella mappa CONDIVISA, i blocchi interamente arrivati. */
+    private fun markDone(fileKey: String, start: Long, endInclusive: Long) {
+        val blockCount = ((fileSize + BLOCK_SIZE - 1) / BLOCK_SIZE).toInt()
         var index = (start / BLOCK_SIZE).toInt()
-        while (index < done.size) {
+        while (index < blockCount) {
             val blockEnd = minOf((index + 1).toLong() * BLOCK_SIZE, fileSize) - 1
             if (blockEnd <= endInclusive) {
-                done[index] = true
+                Ed2kSharedBlocks.complete(fileKey, index)
             } else {
                 break
             }
