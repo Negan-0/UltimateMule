@@ -32,7 +32,7 @@ object FilesVlcScreenBuilder {
     lateinit var filesListContainer: LinearLayout
 
     fun build(activity: MainActivity): LinearLayout {
-    	lastEd2kSignature = ""
+        lastEd2kSignature = ""
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
 
@@ -57,10 +57,6 @@ object FilesVlcScreenBuilder {
             })
 
             activeEd2kTitleInFiles = UiComponents.infoLabel(activity, "Nessun trasferimento eMule attivo.")
-            activeEd2kProgressInFiles = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 100
-                progress = 0
-            }
             activeEd2kPreviewHolder = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
             }
@@ -80,61 +76,16 @@ object FilesVlcScreenBuilder {
             })
 
             activeEd2kBoxInFiles?.addView(activeEd2kTitleInFiles)
-            activeEd2kBoxInFiles?.addView(activeEd2kProgressInFiles)
             activeEd2kBoxInFiles?.addView(activeEd2kPreviewHolder)
             activeEd2kBoxInFiles?.addView(ed2kCtrlRow)
             addView(activeEd2kBoxInFiles)
 
-            // --- BOX 2: MOTORE BITTORRENT ---
-            activeDownloadBoxInFiles = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#182232"))
-                setPadding(20, 16, 20, 16)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+            addView(
+                UiComponents.sectionTitle(
+                    activity,
+                    "Archivio File Completati"
                 )
-                lp.setMargins(0, 0, 0, 16)
-                layoutParams = lp
-            }
-
-            activeDownloadBoxInFiles?.addView(TextView(activity).apply {
-                text = "MOTORE BITTORRENT (DHT / MAGNET)"
-                textSize = 12f
-                setTextColor(Color.parseColor("#38BDF8"))
-                setTypeface(null, Typeface.BOLD)
-            })
-
-            activeDownloadTitleInFiles = UiComponents.infoLabel(activity, "Nessun download BitTorrent attivo.")
-            activeDownloadProgressInFiles = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 100
-                progress = 0
-            }
-
-            activeDownloadPreviewHolderInFiles = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-
-            val dlCtrlRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            dlCtrlRow.addView(UiComponents.compactRowButton(activity, "PAUSA / MANTIENI", "#374151", 1f) {
-                activity.torrentEngine.stopKeepFiles()
-                refreshFiles(activity)
-            })
-            dlCtrlRow.addView(UiComponents.compactRowButton(activity, "ANNULLA ED ELIMINA", "#991B1B", 1f) {
-                activity.torrentEngine.stopAndClearCache()
-                activeDownloadPreviewHolderInFiles.removeAllViews()
-                refreshFiles(activity)
-            })
-
-            activeDownloadBoxInFiles?.addView(activeDownloadTitleInFiles)
-            activeDownloadBoxInFiles?.addView(activeDownloadProgressInFiles)
-            activeDownloadBoxInFiles?.addView(activeDownloadPreviewHolderInFiles)
-            activeDownloadBoxInFiles?.addView(dlCtrlRow)
-            addView(activeDownloadBoxInFiles)
-
-            addView(UiComponents.sectionTitle(activity, "Archivio File Scaricati (Incoming) e Incompleti (Temp)"))
+            )
 
             addView(UiComponents.compactButton(activity, "AGGIORNA ELENCO FILE", "#2563EB") {
                 refreshFiles(activity)
@@ -175,14 +126,17 @@ object FilesVlcScreenBuilder {
             else -> {}
         }
     }
+
     /**
      * Disegna TUTTI i trasferimenti eMule: ognuno ha il suo stato e il suo file,
      * quindi avviare un secondo download non fa sparire il primo dall'elenco.
-     */  
+     */
     fun updateEd2kTransfers(activity: MainActivity, list: List<Ed2kTransfer>) {
         if (list.isEmpty()) {
             activeEd2kTitleInFiles.text = "Nessun trasferimento eMule attivo."
-            activeEd2kProgressInFiles.progress = 0
+            if (::activeEd2kProgressInFiles.isInitialized) {
+                activeEd2kProgressInFiles.progress = 0
+            }
             if (lastEd2kSignature.isNotEmpty()) {
                 lastEd2kSignature = ""
                 activeEd2kPreviewHolder.removeAllViews()
@@ -190,7 +144,6 @@ object FilesVlcScreenBuilder {
             return
         }
 
-        val active = list.firstOrNull { !it.completed && it.error == null }
         val countActive = list.count { !it.completed && it.error == null }
         val totalSpeed = list.sumOf { it.speedKbps }
 
@@ -200,7 +153,10 @@ object FilesVlcScreenBuilder {
         } else {
             "${list.size} file in elenco: trasferimenti completati o in pausa"
         }
-        activeEd2kProgressInFiles.progress = active?.progressPercent ?: 100
+        if (::activeEd2kProgressInFiles.isInitialized) {
+            val active = list.firstOrNull { !it.completed && it.error == null }
+            activeEd2kProgressInFiles.progress = active?.progressPercent ?: 100
+        }
 
         val signature = list.joinToString("|") {
             "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}:${it.speedKbps}"
@@ -229,6 +185,16 @@ object FilesVlcScreenBuilder {
             }
             row.addView(UiComponents.infoLabel(activity, label))
 
+            val downloadProgress = ProgressBar(
+                activity,
+                null,
+                android.R.attr.progressBarStyleHorizontal
+            ).apply {
+                max = 100
+                progress = transfer.progressPercent
+            }
+            row.addView(downloadProgress)
+
             val buttons = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
@@ -253,52 +219,29 @@ object FilesVlcScreenBuilder {
         }
     }
 
-    fun updateTorrentState(activity: MainActivity, state: TorrentStreamState) {
-        when (state) {
-            is TorrentStreamState.Idle -> {
-                activeDownloadTitleInFiles.text = "Nessun download BitTorrent attivo."
-                activeDownloadProgressInFiles.progress = 0
-                TorrentScreenBuilder.torrentStatusText.text = "Stato: Inattivo"
-                TorrentScreenBuilder.torrentProgressBar.progress = 0
-            }
-            is TorrentStreamState.Buffering -> {
-                val info = "${state.torrentTitle}\n${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
-                activeDownloadProgressInFiles.progress = state.progressPercent
-                activeDownloadTitleInFiles.text = info
-                TorrentScreenBuilder.torrentProgressBar.progress = state.progressPercent
-                TorrentScreenBuilder.torrentStatusText.text = info
-            }
-            is TorrentStreamState.Ready -> {
-                val readyMsg = "Pronto per l'anteprima: ${state.videoFile.name}"
-                activeDownloadProgressInFiles.progress = 100
-                activeDownloadTitleInFiles.text = readyMsg
-                TorrentScreenBuilder.torrentProgressBar.progress = 100
-                TorrentScreenBuilder.torrentStatusText.text = readyMsg
-
-                activeDownloadPreviewHolderInFiles.removeAllViews()
-                activeDownloadPreviewHolderInFiles.addView(
-                    UiComponents.compactButton(activity, "APRI ANTEPRIMA LIBVLC", "#16A34A") {
-                        UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, state.videoFile)
-                    }
-                )
-                refreshFiles(activity)
-            }
-            is TorrentStreamState.Error -> {
-                activeDownloadTitleInFiles.text = state.message
-                TorrentScreenBuilder.torrentStatusText.text = state.message
-            }
-        }
+    fun updateTorrentState(
+        activity: MainActivity,
+        state: TorrentStreamState
+    ) {
+        TorrentScreenBuilder.updateTorrentUi(
+            activity,
+            state
+        )
     }
 
     fun refreshFiles(activity: MainActivity) {
         filesListContainer.removeAllViews()
         val base = File(UiComponents.getBaseMulePath(activity))
-        val tempFiles = File(base, "Temp").walkTopDown().filter { it.isFile }.toList()
-        val incomingFiles = File(base, "Incoming").walkTopDown().filter { it.isFile }.toList()
-        val allFiles = (tempFiles + incomingFiles).sortedByDescending { it.lastModified() }
+        val incomingFiles = File(base, "Incoming")
+            .walkTopDown()
+            .filter { it.isFile }
+            .toList()
+
+        val allFiles = incomingFiles
+            .sortedByDescending { it.lastModified() }
 
         if (allFiles.isEmpty()) {
-            filesListContainer.addView(UiComponents.infoLabel(activity, "Nessun file presente in Temp o Incoming."))
+            filesListContainer.addView(UiComponents.infoLabel(activity, "Nessun file presente in Incoming."))
             return
         }
 
@@ -336,9 +279,6 @@ object FilesVlcScreenBuilder {
             val btnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            btnRow.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
-                UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, file)
-            })
             btnRow.addView(UiComponents.compactRowButton(activity, "APRI", "#16A34A", 1f) {
                 UiComponents.openFileDirectly(activity, activity.vlcManager, file)
             })
