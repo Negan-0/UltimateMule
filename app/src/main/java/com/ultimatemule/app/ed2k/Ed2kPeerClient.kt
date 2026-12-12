@@ -54,21 +54,28 @@ class Ed2kPeerClient(
         if (fileHash.size != 16) return false
         if (fileSize <= 0L) return false
 
+        Ed2kLog.init(partFile)
+        Ed2kLog.log("=== Avvio download da $peerIp:$peerPort | size=$fileSize | hash=${Ed2kLog.hex(fileHash)}")
+
         val socket = Socket()
         try {
             socket.connect(InetSocketAddress(peerIp, peerPort), CONNECT_TIMEOUT_MS)
             socket.soTimeout = 30_000
             socket.tcpNoDelay = true
+            Ed2kLog.log("TCP connesso a $peerIp:$peerPort")
         } catch (e: ConnectException) {
             closeQuietly(socket)
+            Ed2kLog.log("Connessione rifiutata da $peerIp:$peerPort")
             onStatus(0L, 0, "Connessione rifiutata da $peerIp:$peerPort")
             return false
         } catch (_: SocketTimeoutException) {
             closeQuietly(socket)
+            Ed2kLog.log("Timeout connessione verso $peerIp:$peerPort")
             onStatus(0L, 0, "Timeout connessione verso $peerIp:$peerPort")
             return false
         } catch (e: Exception) {
             closeQuietly(socket)
+            Ed2kLog.log("Connessione fallita ($peerIp:$peerPort): ${e.javaClass.simpleName}")
             onStatus(0L, 0, "Connessione fallita ($peerIp:$peerPort): ${e.javaClass.simpleName}")
             return false
         }
@@ -80,15 +87,18 @@ class Ed2kPeerClient(
             onStatus(0L, 0, "Handshake con $peerIp:$peerPort...")
             output.write(buildHello())
             output.flush()
+            Ed2kLog.log("OP_HELLO inviato, attendo risposta...")
 
             if (!waitForHello(input, output)) {
+                Ed2kLog.log("Handshake fallito con $peerIp:$peerPort")
                 onStatus(0L, 0, "$peerIp:$peerPort non ha completato l'handshake")
                 return false
             }
 
             output.write(buildPacket(OP_SETREQFILEID, fileHash))
-            output.write(buildPacket(OP_STARTUPLOADREQ, fileHash))   // prima: ByteArray(0)
+            output.write(buildPacket(OP_STARTUPLOADREQ, fileHash))
             output.flush()
+            Ed2kLog.log("OP_SETREQFILEID + OP_STARTUPLOADREQ inviati")
 
             var availableParts: BooleanArray? = null
             val gotSlot = waitForUploadSlot(input) { parts -> availableParts = parts }
@@ -96,6 +106,7 @@ class Ed2kPeerClient(
 
             return transfer(output, input, availableParts)
         } catch (e: Exception) {
+            Ed2kLog.log("Errore con $peerIp:$peerPort: ${e.javaClass.simpleName}: ${e.message}")
             onStatus(0L, 0, "Errore con $peerIp:$peerPort: ${e.message ?: e.javaClass.simpleName}")
             return false
         } finally {
@@ -114,12 +125,17 @@ class Ed2kPeerClient(
             if (packet == null) return false
 
             when (packet.opcode) {
-                OP_HELLOANSWER -> return true
+                OP_HELLOANSWER -> {
+                    Ed2kLog.log("OP_HELLOANSWER ricevuto")
+                    return true
+                }
                 OP_HELLO -> {
+                    Ed2kLog.log("OP_HELLO ricevuto dal peer, rispondo con HELLOANSWER")
                     output.write(buildHelloAnswer())
                     output.flush()
                 }
                 OP_FILEREQANSNOFIL -> return false
+                else -> Ed2kLog.log("Handshake: ignorato opcode=0x" + Integer.toHexString(packet.opcode))
             }
         }
         return false
@@ -136,24 +152,40 @@ class Ed2kPeerClient(
             if (packet == null) return false
 
             when (packet.opcode) {
-                OP_ACCEPTUPLOADREQ -> return true
+                OP_ACCEPTUPLOADREQ -> {
+                    Ed2kLog.log("Slot di upload ottenuto da $peerIp:$peerPort")
+                    return true
+                }
                 OP_QUEUERANK -> {
                     val rank = readUInt32(packet.payload, 0)
                     onStatus(0L, 0, "In coda su $peerIp:$peerPort (posizione $rank)")
+                    Ed2kLog.log("In coda su $peerIp:$peerPort (posizione $rank)")
                 }
-                OP_FILESTATUS -> onFileStatus(parseFileStatus(packet.payload))
+                OP_FILESTATUS -> {
+                    val parts = parseFileStatus(packet.payload)
+                    onFileStatus(parts)
+                    Ed2kLog.log("FileStatus ricevuto: parti=" +
+                        (parts?.joinToString("") { if (it) "1" else "0" } ?: "non valide"))
+                }
                 OP_FILEREQANSNOFIL -> {
                     onStatus(0L, 0, "$peerIp:$peerPort non ha piu' il file")
+                    Ed2kLog.log("Il peer non ha il file")
                     return false
                 }
                 OP_QUEUEFULL -> {
-                onStatus(0L, 0, "$peerIp:$peerPort: coda piena")
-                return false
+                    onStatus(0L, 0, "$peerIp:$peerPort: coda piena")
+                    Ed2kLog.log("Coda piena su $peerIp:$peerPort")
+                    return false
+                }
+                OP_CANCELTRANSFER -> {
+                    Ed2kLog.log("CANCELTRANSFER durante l'attesa dello slot")
+                    return false
+                }
+                else -> Ed2kLog.log("Attesa slot: ignorato opcode=0x" + Integer.toHexString(packet.opcode))
             }
-            OP_CANCELTRANSFER -> return false
         }
-    }
-    return false
+        Ed2kLog.log("Tempo di attesa slot scaduto (${QUEUE_WAIT_MS / 1000}s)")
+        return false
     }
 
     private fun transfer(output: OutputStream, input: InputStream, availableParts: BooleanArray?): Boolean {
@@ -169,20 +201,29 @@ class Ed2kPeerClient(
             if (raf.length() < fileSize) raf.setLength(fileSize)
 
             while (!isCancelled()) {
+                // Fino a 3 blocchi DIVERSI (nextRange ora parte da scanFrom).
+                // ATTENZIONE: eMule/aMule spezzano ogni blocco in molti pacchetti
+                // piccoli (~10 KB), quindi il batch e' completo quando sono arrivati
+                // tutti i BYTE richiesti, non un pacchetto per blocco.
                 val batch = ArrayList<LongArray>(BLOCKS_PER_REQUEST)
+                var scanFrom = 0
                 while (batch.size < BLOCKS_PER_REQUEST) {
-                    val range = nextRange(done, availableParts) ?: break
+                    val range = nextRange(done, availableParts, scanFrom) ?: break
                     batch.add(range)
+                    scanFrom = ((range[0] / BLOCK_SIZE) + 1L).toInt()
                 }
                 if (batch.isEmpty()) break
+
+                val expected = batch.sumOf { it[1] - it[0] }
+                var received = 0L
+                Ed2kLog.log("Richiedo ${batch.size} blocchi ($expected B) a $peerIp:$peerPort: " +
+                    batch.joinToString(", ") { "${it[0]}-${it[1]}" })
 
                 output.write(buildRequestParts(batch))
                 output.flush()
 
-                var pending = batch.size
                 val batchDeadline = System.currentTimeMillis() + BATCH_TIMEOUT_MS
-
-                while (pending > 0 && System.currentTimeMillis() < batchDeadline && !isCancelled()) {
+                while (received < expected && System.currentTimeMillis() < batchDeadline && !isCancelled()) {
                     val packet = try {
                         readPacket(input)
                     } catch (_: SocketTimeoutException) {
@@ -192,8 +233,9 @@ class Ed2kPeerClient(
 
                     when (packet.opcode) {
                         OP_SENDINGPART -> {
+                            // Layout: <hash 16><start 4><end 4><dati>
                             val payload = packet.payload
-                            if (payload.size > 24) {
+                            if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
                                 val start = readUInt32(payload, 16)
                                 val actualDataLen = payload.size - 24
                                 if (start < fileSize && actualDataLen > 0) {
@@ -202,15 +244,15 @@ class Ed2kPeerClient(
                                     raf.write(payload, 24, writeLen)
                                     downloaded += writeLen
                                     speedWindowBytes += writeLen
+                                    received += writeLen
                                     markDone(done, start, start + writeLen - 1)
-                                    pending--
                                 }
                             }
                         }
                         OP_COMPRESSEDPART -> {
-                            // Layout: <hash 16><start 4><compSize 4><compressedData>
+                            // Layout: <hash 16><start 4><dim. originale 4><dati compressi>
                             val payload = packet.payload
-                            if (payload.size > 24) {
+                            if (payload.size > 24 && fileHash.contentEquals(payload.copyOfRange(0, 16))) {
                                 val start = readUInt32(payload, 16)
                                 val compressedSlice = payload.copyOfRange(24, payload.size)
                                 val decompressed = inflate(compressedSlice)
@@ -220,13 +262,22 @@ class Ed2kPeerClient(
                                     raf.write(decompressed, 0, writeLen)
                                     downloaded += writeLen
                                     speedWindowBytes += writeLen
+                                    received += writeLen
                                     markDone(done, start, start + writeLen - 1)
-                                    pending--
                                 }
                             }
                         }
-                        OP_FILEREQANSNOFIL -> return false
-                        OP_CANCELTRANSFER -> return false
+                        OP_QUEUERANK -> Ed2kLog.log(
+                            "Rimesso in coda durante il transfer (rank=${readUInt32(packet.payload, 0)})")
+                        OP_FILEREQANSNOFIL -> {
+                            Ed2kLog.log("FILEREQANSNOFIL durante il transfer")
+                            return false
+                        }
+                        OP_CANCELTRANSFER -> {
+                            Ed2kLog.log("CANCELTRANSFER durante il transfer")
+                            return false
+                        }
+                        else -> Ed2kLog.log("Transfer: ignorato opcode=0x" + Integer.toHexString(packet.opcode))
                     }
 
                     val now = System.currentTimeMillis()
@@ -234,12 +285,15 @@ class Ed2kPeerClient(
                     if (elapsed >= 1000) {
                         val speed = ((speedWindowBytes * 1000) / elapsed / 1024).toInt()
                         speedWindowStart = now
-                        speedWindowBytes = 0
+                        speedWindowBytes = 0L
                         onStatus(downloaded, speed, "Download da $peerIp:$peerPort")
                     }
                 }
 
-                if (pending > 0) return false
+                if (received < expected) {
+                    Ed2kLog.log("Timeout batch: ricevuti $received byte su $expected da $peerIp:$peerPort")
+                    return false
+                }
             }
 
             try {
@@ -248,20 +302,25 @@ class Ed2kPeerClient(
             }
         }
 
+        val completed = done.count { it }
+        Ed2kLog.log("Transfer terminato: blocchi $completed/${done.size} completi")
         return done.all { it }
     }
 
-    private fun nextRange(done: BooleanArray, availableParts: BooleanArray?): LongArray? {
-        for (index in done.indices) {
+    private fun nextRange(done: BooleanArray, availableParts: BooleanArray?, fromIndex: Int): LongArray? {
+        for (index in fromIndex.coerceAtLeast(0) until done.size) {
             if (done[index]) continue
             val start = index.toLong() * BLOCK_SIZE
             if (start >= fileSize) continue
 
+            // Salta solo le parti che il peer HA DICHIARATO di non avere.
+            // Il blocco NON va piu' spezzato al confine tra due parti (9,72 MB):
+            // la seconda meta' del blocco a cavallo non veniva mai richiesta
+            // e il download restava bloccato per sempre.
             val partIndex = (start / PART_SIZE).toInt()
             if (availableParts != null && partIndex < availableParts.size && !availableParts[partIndex]) continue
 
-            val partEnd = (partIndex + 1).toLong() * PART_SIZE
-            val end = minOf(start + BLOCK_SIZE, fileSize, partEnd)
+            val end = minOf(start + BLOCK_SIZE, fileSize)
             if (end <= start) continue
             return longArrayOf(start, end)
         }
@@ -291,7 +350,8 @@ class Ed2kPeerClient(
         val parts = BooleanArray(count)
         for (i in 0 until count) {
             val byteIndex = 18 + i / 8
-            val mask = 0x80 shr (i % 8)
+            // eMule scrive la mappa dal bit PIU' BASSO: parte 0 = 0x01, parte 1 = 0x02...
+            val mask = 1 shl (i % 8)
             parts[i] = (payload[byteIndex].toInt() and mask) != 0
         }
         return parts
@@ -377,18 +437,25 @@ class Ed2kPeerClient(
         if (protocol < 0) return null
 
         val length = readIntLe(input) ?: return null
-        if (length < 1 || length > MAX_PACKET_SIZE) return null
+        if (length < 1 || length > MAX_PACKET_SIZE) {
+            Ed2kLog.log("Pacchetto scartato: length=$length")
+            return null
+        }
 
         val body = readFully(input, length) ?: return null
 
         if (protocol == 0xD4) {
-            val plain = inflate(body) ?: return null
-            if (plain.isEmpty()) return null
+            val plain = inflate(body)
+            if (plain == null || plain.isEmpty()) {
+                Ed2kLog.log("Decompressione pacchetto compresso (0xD4) fallita")
+                return null
+            }
             return Ed2kPacket(plain[0].toInt() and 0xFF, plain.copyOfRange(1, plain.size))
         }
         if (protocol == 0xE3 || protocol == 0xC5 || protocol == 0x01) {
             return Ed2kPacket(body[0].toInt() and 0xFF, body.copyOfRange(1, body.size))
         }
+        Ed2kLog.log("Byte protocollo sconosciuto: 0x" + Integer.toHexString(protocol))
         return null
     }
 
