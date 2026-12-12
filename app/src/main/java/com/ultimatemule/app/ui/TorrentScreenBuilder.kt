@@ -1,16 +1,17 @@
 package com.ultimatemule.app.ui
 
-import android.graphics.Color
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import com.ultimatemule.app.MainActivity
+import com.ultimatemule.app.streaming.TorrentStreamState
 
 object TorrentScreenBuilder {
 
     lateinit var torrentStatusText: TextView
     lateinit var torrentProgressBar: ProgressBar
+    lateinit var torrentPreviewContainer: LinearLayout
 
     fun build(activity: MainActivity): LinearLayout {
         return LinearLayout(activity).apply {
@@ -43,6 +44,11 @@ object TorrentScreenBuilder {
             addView(torrentStatusText)
             addView(torrentProgressBar)
 
+            torrentPreviewContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            addView(torrentPreviewContainer)
+
             val ctrlRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
@@ -53,6 +59,55 @@ object TorrentScreenBuilder {
                 activity.torrentEngine.stopAndClearCache()
             })
             addView(ctrlRow)
+        }
+    }
+
+    fun updateTorrentUi(
+        activity: MainActivity,
+        state: TorrentStreamState
+    ) {
+        when (state) {
+            is TorrentStreamState.Idle -> {
+                torrentStatusText.text = "Stato: Inattivo"
+                torrentProgressBar.progress = 0
+                torrentPreviewContainer.removeAllViews()
+            }
+
+            is TorrentStreamState.Buffering -> {
+                torrentProgressBar.progress = state.progressPercent
+                torrentStatusText.text = """
+${state.torrentTitle}
+
+${state.progressPercent}%
+
+↓ ${state.downloadSpeedKbps} KB/s
+
+Peer: ${state.peers}
+                """.trimIndent()
+            }
+
+            is TorrentStreamState.Ready -> {
+                torrentProgressBar.progress = 100
+                torrentStatusText.text = "Completato"
+                torrentPreviewContainer.removeAllViews()
+                torrentPreviewContainer.addView(
+                    UiComponents.compactButton(
+                        activity,
+                        "APRI ANTEPRIMA VLC",
+                        "#16A34A"
+                    ) {
+                        UiComponents.openFullscreenVlcDialog(
+                            activity,
+                            activity.vlcManager,
+                            state.videoFile
+                        )
+                    }
+                )
+            }
+
+            is TorrentStreamState.Error -> {
+                torrentStatusText.text = state.message
+            }
         }
     }
 }
