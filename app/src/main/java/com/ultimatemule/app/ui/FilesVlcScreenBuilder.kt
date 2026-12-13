@@ -79,6 +79,58 @@ object FilesVlcScreenBuilder {
             activeEd2kBoxInFiles?.addView(activeEd2kPreviewHolder)
             activeEd2kBoxInFiles?.addView(ed2kCtrlRow)
             addView(activeEd2kBoxInFiles)
+
+            // --- BOX 2: MOTORE BITTORRENT ---
+            activeDownloadBoxInFiles = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.parseColor("#182232"))
+                setPadding(20, 16, 20, 16)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                lp.setMargins(0, 0, 0, 14)
+                layoutParams = lp
+            }
+
+            activeDownloadBoxInFiles?.addView(TextView(activity).apply {
+                text = "MOTORE BITTORRENT (DHT / MAGNET)"
+                textSize = 12f
+                setTextColor(Color.parseColor("#38BDF8"))
+                setTypeface(null, Typeface.BOLD)
+            })
+
+            activeDownloadTitleInFiles = UiComponents.infoLabel(activity, "Nessun download BitTorrent attivo.")
+            activeDownloadProgressInFiles = ProgressBar(
+                activity,
+                null,
+                android.R.attr.progressBarStyleHorizontal
+            ).apply {
+                max = 100
+                progress = 0
+            }
+            activeDownloadPreviewHolderInFiles = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            val torrentCtrlRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            torrentCtrlRow.addView(UiComponents.compactRowButton(activity, "FERMA (MANTIENI)", "#374151", 1f) {
+                activity.torrentEngine.stopKeepFiles()
+                refreshFiles(activity)
+            })
+            torrentCtrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA CACHE", "#991B1B", 1f) {
+                activity.torrentEngine.stopAndClearCache()
+                activeDownloadPreviewHolderInFiles.removeAllViews()
+                refreshFiles(activity)
+            })
+
+            activeDownloadBoxInFiles?.addView(activeDownloadTitleInFiles)
+            activeDownloadBoxInFiles?.addView(activeDownloadProgressInFiles)
+            activeDownloadBoxInFiles?.addView(activeDownloadPreviewHolderInFiles)
+            activeDownloadBoxInFiles?.addView(torrentCtrlRow)
+            addView(activeDownloadBoxInFiles)
         }
     }
 
@@ -212,6 +264,44 @@ object FilesVlcScreenBuilder {
             activity,
             state
         )
+
+        if (!::activeDownloadTitleInFiles.isInitialized || !::activeDownloadProgressInFiles.isInitialized) {
+            return
+        }
+
+        when (state) {
+            is TorrentStreamState.Idle -> {
+                activeDownloadTitleInFiles.text = "Nessun download BitTorrent attivo."
+                activeDownloadProgressInFiles.progress = 0
+                activeDownloadPreviewHolderInFiles.removeAllViews()
+            }
+
+            is TorrentStreamState.Buffering -> {
+                val title = state.torrentTitle.ifBlank { "Torrent in corso" }
+                activeDownloadTitleInFiles.text =
+                    "$title\n${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
+                activeDownloadProgressInFiles.progress = state.progressPercent
+                activeDownloadPreviewHolderInFiles.removeAllViews()
+            }
+
+            is TorrentStreamState.Ready -> {
+                val title = state.torrentTitle.ifBlank { state.videoFile.name }
+                activeDownloadTitleInFiles.text = "Pronto: $title"
+                activeDownloadProgressInFiles.progress = 100
+                activeDownloadPreviewHolderInFiles.removeAllViews()
+                activeDownloadPreviewHolderInFiles.addView(
+                    UiComponents.compactButton(activity, "APRI ANTEPRIMA VLC", "#16A34A") {
+                        UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, state.videoFile)
+                    }
+                )
+                refreshFiles(activity)
+            }
+
+            is TorrentStreamState.Error -> {
+                activeDownloadTitleInFiles.text = "Errore: ${state.message}"
+                activeDownloadPreviewHolderInFiles.removeAllViews()
+            }
+        }
     }
 
     fun refreshFiles(activity: MainActivity) {
