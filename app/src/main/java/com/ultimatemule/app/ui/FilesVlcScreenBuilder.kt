@@ -290,7 +290,7 @@ object FilesVlcScreenBuilder {
                 activeDownloadProgressInFiles.progress = 100
                 activeDownloadPreviewHolderInFiles.removeAllViews()
                 activeDownloadPreviewHolderInFiles.addView(
-                    UiComponents.compactButton(activity, "APRI ANTEPRIMA VLC", "#16A34A") {
+                    UiComponents.compactButton(activity, "APRI FILE", "#16A34A") {
                         UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, state.videoFile)
                     }
                 )
