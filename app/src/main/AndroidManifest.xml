@@ -14,7 +14,7 @@
     <application
         android:allowBackup="true"
         android:label="UltimateMule"
-        android:icon="@drawable/UltimateMuleLogo"
+        android:icon="@drawable/ultimatemulelogo"
         android:supportsRtl="true"
         android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
