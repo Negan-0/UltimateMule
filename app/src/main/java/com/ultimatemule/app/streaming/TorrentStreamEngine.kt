@@ -139,6 +139,36 @@ class TorrentStreamEngine(private val context: Context) {
         } catch (_: Throwable) {}
     }
 
+    private fun getConfiguredTrackers(): List<String> {
+        val prefs = context.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString("ut_custom_trackers", null)
+        val parsed = raw
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter {
+                it.isNotBlank() && (
+                    it.startsWith("udp://", true) ||
+                        it.startsWith("http://", true) ||
+                        it.startsWith("https://", true)
+                    )
+            }
+            ?.distinct()
+            ?.toList()
+            .orEmpty()
+
+        return if (parsed.isNotEmpty()) parsed else DEFAULT_TRACKERS
+    }
+
+    private fun injectConfiguredTrackers(handle: TorrentHandle) {
+        if (!handle.isValid) return
+        try {
+            val trackers = getConfiguredTrackers()
+            for (tr in trackers) {
+                handle.addTracker(AnnounceEntry(tr))
+            }
+        } catch (_: Throwable) {}
+    }
+
     fun startStream(rawInput: String) {
         val previousJob = monitorJob
         monitorJob = scope.launch {
@@ -219,6 +249,7 @@ class TorrentStreamEngine(private val context: Context) {
                         activeHandle = findNewestTorrentHandle(session)
                         if (activeHandle != null && activeHandle.isValid) {
                             pinnedSwigObjects.add(activeHandle)
+                            injectConfiguredTrackers(activeHandle)
                         }
                     }
 
@@ -625,11 +656,13 @@ class TorrentStreamEngine(private val context: Context) {
             .replace("\n", "")
             .replace("\r", "")
 
+        val trackers = getConfiguredTrackers()
+
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             val bytes = downloadWithOkHttpGzip(trimmed)
             val extractedMagnet = extractMagnetOrHashFromBytes(bytes)
             return if (extractedMagnet != null) {
-                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet))
+                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet, trackers))
             } else {
                 val tempTorrent = File(currentTempDir, "remote_${System.currentTimeMillis()}.torrent")
                 tempTorrent.writeBytes(bytes)
@@ -646,20 +679,20 @@ class TorrentStreamEngine(private val context: Context) {
         if (localFile != null && localFile.exists()) {
             val extractedMagnet = extractMagnetOrHashFromBytes(localFile.readBytes())
             return if (extractedMagnet != null) {
-                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet))
+                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet, trackers))
             } else {
                 ResolvedInput.TorrentFile(localFile)
             }
         }
 
         if (trimmed.startsWith("magnet:?", ignoreCase = true)) {
-            return ResolvedInput.Magnet(appendDefaultTrackers(trimmed))
+            return ResolvedInput.Magnet(appendDefaultTrackers(trimmed, trackers))
         }
 
         val cleanHash = trimmed.removePrefix("urn:btih:").trim()
         if (cleanHash.matches(INFOHASH_HEX_REGEX) || cleanHash.matches(INFOHASH_BASE32_REGEX)) {
             val magnet = "magnet:?xt=urn:btih:$cleanHash"
-            return ResolvedInput.Magnet(appendDefaultTrackers(magnet))
+            return ResolvedInput.Magnet(appendDefaultTrackers(magnet, trackers))
         }
 
         throw IllegalArgumentException("Inserisci un link Magnet valido, un InfoHash o un URL .torrent.")
@@ -807,9 +840,12 @@ class TorrentStreamEngine(private val context: Context) {
             return null
         }
 
-        private fun appendDefaultTrackers(magnetUri: String): String {
+        private fun appendDefaultTrackers(
+            magnetUri: String,
+            trackers: List<String> = DEFAULT_TRACKERS
+        ): String {
             val sb = StringBuilder(magnetUri.trim())
-            for (tr in DEFAULT_TRACKERS) {
+            for (tr in trackers) {
                 val encoded = Uri.encode(tr)
                 if (!magnetUri.contains(tr, ignoreCase = true) && !magnetUri.contains(encoded, ignoreCase = true)) {
                     sb.append("&tr=").append(encoded)
