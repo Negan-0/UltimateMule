@@ -167,6 +167,26 @@ object SettingsScreenBuilder {
             }
             addView(chkUtDht)
             addView(chkUtSequential)
+            
+            val defaultTrackersText = """
+                udp://tracker.opentrackr.org:1337/announce
+                udp://open.stealth.si:80/announce
+                udp://tracker.torrent.eu.org:451/announce
+                udp://exodus.desync.com:6969/announce
+                udp://tracker.moeking.me:6969/announce
+                udp://explodie.org:6969/announce
+                udp://tracker1.bt.moack.co.kr:80/announce
+                http://tracker.opentrackr.org:1337/announce
+            """.trimIndent()
+
+            addView(UiComponents.infoLabel(activity, "Tracker Torrent Aggiuntivi (uno per riga, es. udp://... o http://...):"))
+            val utTrackersInput = UiComponents.styledEditText(
+                activity,
+                prefs.getString("ut_custom_trackers", defaultTrackersText) ?: defaultTrackersText
+            ).apply {
+                minLines = 4
+            }
+            addView(utTrackersInput)
 
             // =================================================================
             // SEZIONE 3: CONFIGURAZIONE COMPLETA mIRC & PROTEZIONE OFFUSCAMENTO IP
@@ -212,6 +232,7 @@ object SettingsScreenBuilder {
                     .putString("custom_torrent_sites", torrentSitesInput.text.toString().trim())
                     .putString("emule_tcp", emuleTcp.text.toString().trim())
                     .putString("emule_udp", emuleUdp.text.toString().trim())
+                    .putString("ut_custom_trackers", utTrackersInput.text.toString().trim())
                     .putString("emule_max_sources", emuleMaxSources.text.toString().trim())
                     .putString("emule_max_conn", emuleMaxConn.text.toString().trim())
                     .putString("emule_dl_limit", emuleDlLimit.text.toString().trim())
