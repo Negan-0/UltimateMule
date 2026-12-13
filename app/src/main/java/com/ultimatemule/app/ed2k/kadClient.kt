@@ -487,6 +487,12 @@ class KadClient(
         private const val LEARNED_FILE = "kad_contacts.dat"
         private const val LEARNED_CONTACTS_MAX = 200
 
+        /** FIX KAD-16: un nodo vivo senza ID resta "vivo" per 10 minuti dall'ultima risposta. */
+        private const val ANON_ALIVE_TTL_MS = 10 * 60 * 1000L
+
+        /** FIX KAD-16: retry dell'HELLO di promozione verso un anonimo che continua a rispondere. */
+        private const val ANON_HELLO_RETRY_MS = 2 * 60 * 1000L
+
         /** Se la tabella si svuota, i seed si ricaricano al piu' ogni 5 minuti. */
         private const val SEED_RELOAD_INTERVAL_MS = 5 * 60 * 1000L
 
@@ -584,7 +590,8 @@ class KadClient(
 
     fun contactCount(): Int = table?.size() ?: 0
 
-    fun verifiedCount(): Int = table?.verifiedCount() ?: 0
+    /** FIX KAD-16: i vivi senza ID contano come verificati (un nodo che risponde > dieci seed muti). */
+    fun verifiedCount(): Int = (table?.verifiedCount() ?: 0) + aliveAnon.size
 
     fun isConnected(): Boolean = verifiedCount() >= MIN_CONTACTS_CONNECTED
 
@@ -704,7 +711,8 @@ class KadClient(
         } catch (_: Exception) {
         }
         socket = null
-        // FIX KAD-14: i contatti verificati si ritrovano al prossimo avvio.
+        // FIX KAD-14/16: contatti verificati E vivi senza ID si ritrovano al
+        // prossimo avvio (saveLearnedContacts li scrive entrambi).
         saveLearnedContacts()
         table = null
         collectors.clear()
@@ -712,6 +720,7 @@ class KadClient(
         lookups.clear()
         peerSeedTried.clear()
         rxCounts.clear()
+        aliveAnon.clear()
     }
 
     // ------------------------------------------------------------------ ricerca
@@ -730,7 +739,10 @@ class KadClient(
         try {
             // FIX KAD-12: primo salto sui contatti VERIFICATI piu' vicini:
             // interrogare i nodi morti di nodes.dat non ha mai prodotto nulla.
-            val nodes = table?.closestTo(key, FIRST_HOP, verifiedFirst = true) ?: return emptyList()
+            // FIX KAD-16: anche i nodi vivi SENZA ID partecipano al primo salto:
+            // sono gli unici che hanno dimostrato di rispondere.
+            val nodes = (table?.closestTo(key, FIRST_HOP, verifiedFirst = true) ?: return emptyList()) +
+                anonAliveContacts().take(2)
             if (nodes.isEmpty()) return emptyList()
 
             // La ricerca non finisce su questi 8 nodi: si registra una ricerca di
@@ -766,7 +778,8 @@ class KadClient(
         collectors[mapKey] = collector
 
         try {
-            val nodes = table?.closestTo(fileHash, FIRST_HOP, verifiedFirst = true) ?: return emptyList()
+            val nodes = (table?.closestTo(fileHash, FIRST_HOP, verifiedFirst = true) ?: return emptyList()) +
+                anonAliveContacts().take(2)
             if (nodes.isEmpty()) return emptyList()
 
             registerLookup(fileHash, nodes, LookupKind.SOURCE, fileSize)
@@ -814,6 +827,26 @@ class KadClient(
             // nessuna attivita' da 2 secondi: inutile aspettare
             if (collector.answeredBy.isNotEmpty() && System.currentTimeMillis() - lastActivity > 2_000) return
         }
+    }
+
+    /**
+     * FIX KAD-16: i nodi vivi senza ID (peer seed del download, risponditori
+     * layout A) partecipano alle ricerche finche' non rispondono a un HELLO
+     * con il loro ID (promozione a contatto pieno). Un nodo VIVO e' interroga-
+     * bile per keyword/fonti anche senza essere nel nostro spazio XOR: gli si
+     * spara una 0x21/0x33/0x34 e la risposta (se hanno i dati) e' identica.
+     */
+    private fun anonAliveContacts(): List<KadContact> {
+        val now = System.currentTimeMillis()
+        return aliveAnon.entries
+            .filter { now - it.value < ANON_ALIVE_TTL_MS }
+            .mapNotNull { entry ->
+                val (ip, port) = entry.key.split(":").let {
+                    it.getOrNull(0) to it.getOrNull(1)?.toIntOrNull()
+                }
+                if (ip == null || port == null) return@mapNotNull null
+                KadContact(ByteArray(16), ip, port, 0, 9)
+            }
     }
 
     // ------------------------------------------------------------------ ricezione
@@ -892,14 +925,52 @@ class KadClient(
         }
 
         // FIX KAD-8: QUALUNQUE pacchetto valido prova che il mittente e' vivo.
-        // Se e' un contatto noto viene marcato verificato (failures = 0).
+        // Se e' un contatto noto viene marcato verificato (failures = 0);
+        // se NON lo e' (peer seed del download, risponditore layout A) viene
+        // comunque catturato: FIX KAD-16.
         markNodeAlive(ip, sourcePort)
+        markAnonAlive(ip, sourcePort)
     }
 
     /** Una risposta da questo nodo prova che e' vivo: lo marca nella tabella. */
     private fun markNodeAlive(ip: String, udpPort: Int) {
         table?.markAlive(ip, udpPort)
     }
+
+    /**
+     * FIX KAD-16: un nodo HA risposto ma non e' un contatto della tabella (il
+     * caso tipico: il peer seed del download che risponde 0x09, o il risponditore
+     * layout A senza ID). Prima qui finiva nel nulla: markAlive non trovava nulla
+     * e il "nodo vivo" piu' importante della sessione non veniva contato MAI
+     * (0/82 verificati per sempre). Ora:
+     *  - lo si conta subito tra i vivi (aliveAnon);
+     *  - lo si saluta subito (HELLO_REQ): la risposta 0x19 porta il suo ID e lo
+     *    promuove a contatto pieno della tabella;
+     *  - viene interrogato dai lookup finche' resta anonimo (un nodo che risponde
+     *    vale piu' di dieci seed mai sentiti);
+     *  - a fine sessione entra in kad_contacts.dat (ip/porta, ID zero) e si
+     *    ritrova vivo al prossimo avvio.
+     */
+    private fun markAnonAlive(ip: String, udpPort: Int) {
+        val routing = table ?: return
+        if (udpPort !in 1..65535) return
+        val key = "$ip:$udpPort"
+        val known = routing.allContacts().any { it.ip == ip }
+        if (known) return // in tabella: se ne occupa markAlive
+        val now = System.currentTimeMillis()
+        val previous = aliveAnon.put(key, now)
+        if (previous == null) {
+            onLog("Kad: nodo vivo senza ID: $key (HELLO per scoprirne l'ID)")
+            sendTo(buildHello(OP_HELLO_REQ), ip, udpPort)
+        } else if (now - previous > ANON_HELLO_RETRY_MS) {
+            // risponde da un po' ma non si e' ancora promosso (l'HELLO si e'
+            // perso o e' rimasto senza risposta): ritenta ogni 2 minuti.
+            sendTo(buildHello(OP_HELLO_REQ), ip, udpPort)
+        }
+    }
+
+    /** FIX KAD-16: "ip:porta" -> ultimo istante di risposta di un nodo vivo senza ID. */
+    private val aliveAnon = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private fun handleBootstrapRes(payload: ByteArray, ip: String, sourcePort: Int) {
         val routing = table ?: return
@@ -1088,10 +1159,13 @@ class KadClient(
     private fun randomLookup(routing: KadRoutingTable) {
         if (routing.size() == 0) return
         val target = ByteArray(16).also { refreshRandom.nextBytes(it) }
-        val contacts = routing.closestTo(target, REQUESTS_PER_BUCKET, verifiedFirst = true)
+        // FIX KAD-16: anche i vivi anonimi vengono interrogati: sono nodi che
+        // rispondono, e ogni loro 0x29 puo' contenere contatti veri.
+        val contacts = (routing.closestTo(target, REQUESTS_PER_BUCKET, verifiedFirst = true) +
+            anonAliveContacts().take(1)).take(REQUESTS_PER_BUCKET)
         if (contacts.isEmpty()) return
         contacts.forEach { sendTracked(buildFindNodeRequest(target, it.id), contact = it) }
-        registerLookup(target, contacts, LookupKind.NODES)
+        registerLookup(target, contacts.filter { it.id.any { b -> b != 0.toByte() } }, LookupKind.NODES)
         onLog("Kad: lookup su ID casuale, ${contacts.size} richieste 0x21")
     }
 
@@ -1136,6 +1210,7 @@ class KadClient(
         if (kad1) {
             // 0x18 (pre-0.47a): ID + porta TCP + vecchi tag, niente campo versione
             table?.add(KadContact(id, ip, sourcePort, tcpPort, 2))
+            promoteAnon(ip, sourcePort)
             return
         }
         if (payload.size < 20) return
@@ -1147,7 +1222,16 @@ class KadClient(
         if (tags != null && (tags.miscOptions and 0x01) != 0) return
 
         val udpPort = tags?.sourceUdpPort?.takeIf { it in 1..65535 } ?: sourcePort
+        // FIX KAD-16: il nodo era nella mappa dei vivi senza ID (peer seed,
+        // risponditore layout A): la sua risposta HELLO lo promuove a contatto
+        // pieno e lo toglie dagli anonimi.
+        promoteAnon(ip, sourcePort)
         table?.add(KadContact(id, ip, udpPort, tcpPort, version))
+    }
+
+    /** FIX KAD-16: l'anonimo ha risposto all'HELLO: entra in tabella con l'ID appena appreso. */
+    private fun promoteAnon(ip: String, udpPort: Int) {
+        aliveAnon.remove("$ip:$udpPort")
     }
 
     /**
@@ -1442,6 +1526,11 @@ class KadClient(
             // 5. lookup su un ID casuale: e' cosi' che la tabella trova nodi nuovi
             if (tick % 5 == 0 && routing.verifiedCount() >= 3) randomLookup(routing)
 
+            // 5b. FIX KAD-17: i vivi anonimi vanno tenuti caldi e maturati:
+            //     bootstrap di keep-alive (risposta = ancora vivo) e i loro ID
+            //     si scoprono con l'HELLO già mandato alla prima risposta.
+            keepAliveAnon()
+
             // 6. ricerche di nodi rimaste appese
             expireLookups()
 
@@ -1463,17 +1552,44 @@ class KadClient(
      * FIX KAD-11: HELLO di prova ai contatti mai verificati, i piu' "rancidi"
      * prima (round-robin per data di ping). 12 per ciclo = la tabella da 170
      * seed viene passata tutta in circa 7 minuti.
+     * FIX KAD-17: insieme all'HELLO si manda anche un BOOTSTRAP_REQ: nel log
+     * utente del 13-12 il peer vivo ha risposto SOLO al bootstrap (E4 01),
+     * non all'HELLO. Molti nodi (e i "peer" kad di eMule in modalita'
+     * bootstrap-only) ignorano l'HELLO di chi non conoscono ma rispondono
+     * sempre al bootstrap: doppia canna, stessa risposta valida.
      */
     private fun probeUnknownContacts(routing: KadRoutingTable) {
         val targets = routing.probeCandidates(PROBE_PER_CYCLE, PROBE_RETRY_MS, System.currentTimeMillis())
         if (targets.isEmpty()) return
 
         val hello = buildHello(OP_HELLO_REQ)
-        targets.forEach { sendTracked(hello, it) }
+        val bootstrap = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
+        targets.forEach {
+            sendTracked(hello, it)
+            send(bootstrap, it)
+        }
         onLog(
-            "Kad: ping HELLO a ${targets.size} contatti non verificati " +
+            "Kad: ping HELLO+BOOTSTRAP a ${targets.size} contatti non verificati " +
                 "(${routing.verifiedCount()}/${routing.size()} verificati)"
         )
+    }
+
+    /**
+     * FIX KAD-17: keep-alive dei vivi anonimi: un BOOTSTRAP_REQ ogni tanto
+     * (la risposta 0x09 rinnova il TTL e puo' portare contatti nuovi), e
+     * purga di chi e' scaduto (10 minuti senza rispondere).
+     */
+    private fun keepAliveAnon() {
+        if (aliveAnon.isEmpty()) return
+        val now = System.currentTimeMillis()
+        aliveAnon.entries.removeAll { now - it.value > ANON_ALIVE_TTL_MS }
+        val bootstrap = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
+        aliveAnon.keys.take(5).forEach { key ->
+            val parts = key.split(":")
+            val ip = parts.getOrNull(0) ?: return@forEach
+            val port = parts.getOrNull(1)?.toIntOrNull() ?: return@forEach
+            sendTo(bootstrap, ip, port)
+        }
     }
 
     /** HELLO ai contatti verificati che non si fanno sentire da troppo tempo. */
@@ -1658,17 +1774,24 @@ class KadClient(
      * FIX KAD-14: salva i contatti VERIFICATI (max 200) in un file di testo
      * semplice, uno per riga: "ID ip udp tcp versione lastSeen". Al prossimo
      * avvio la tabella riparte da loro invece che da 170 nodi morti.
+     * FIX KAD-16: anche i vivi SENZA ID (riga "0 ip porta") vengono salvati:
+     * al prossimo avvio ripartono come anonimi e un HELLO ne recupera l'ID.
      */
     private fun saveLearnedContacts() {
         val routing = table ?: return
         val verified = routing.allContacts().filter { it.verified }.take(LEARNED_CONTACTS_MAX)
-        if (verified.isEmpty()) return
+        val anonLines = aliveAnon.keys.take(LEARNED_CONTACTS_MAX).map { key ->
+            val parts = key.split(":")
+            val ip = parts.getOrNull(0) ?: return@map null
+            val port = parts.getOrNull(1) ?: return@map null
+            "00000000000000000000000000000000 $ip $port 0 0 0"
+        }.filterNotNull()
+        if (verified.isEmpty() && anonLines.isEmpty()) return
         try {
             configDir.mkdirs()
             File(configDir, LEARNED_FILE).writeText(
-                verified.joinToString("\n") {
-                    "${it.id.toHex()} ${it.ip} ${it.udpPort} ${it.tcpPort} ${it.version} ${it.lastSeen}"
-                }
+                (verified.map { "${it.id.toHex()} ${it.ip} ${it.udpPort} ${it.tcpPort} ${it.version} ${it.lastSeen}" } +
+                    anonLines).joinToString("\n")
             )
         } catch (_: Exception) {
         }
@@ -1686,6 +1809,13 @@ class KadClient(
                 val udpPort = parts[2].toIntOrNull() ?: return@forEach
                 val tcpPort = parts[3].toIntOrNull() ?: 0
                 val version = parts[4].toIntOrNull() ?: 0
+                // FIX KAD-16: riga "ID zero" = vivo senza ID: riparte come
+                // anonimo (visto di fresco, il TTL non lo butta via subito).
+                if (id.all { it == 0.toByte() }) {
+                    aliveAnon["${parts[1]}:$udpPort"] = System.currentTimeMillis()
+                    loaded++
+                    return@forEach
+                }
                 val contact = KadContact(id, parts[1], udpPort, tcpPort, version)
                 contact.lastSeen = parts.getOrNull(5)?.toLongOrNull() ?: 0L
                 if (routing.add(contact)) loaded++
@@ -1806,4 +1936,5 @@ internal fun ByteArray.toHex(): String {
     }
     return out.toString().uppercase()
 }
-      
+    
+ 
