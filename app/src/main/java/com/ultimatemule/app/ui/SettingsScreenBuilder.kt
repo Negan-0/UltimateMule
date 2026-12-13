@@ -12,6 +12,8 @@ import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.Toast
+import com.ultimatemule.app.ed2k.Ed2kKadManager
+import com.ultimatemule.app.ed2k.Ed2kNetConfig
 import com.ultimatemule.app.search.GlobalSearchEngine
 import java.io.File
 
@@ -101,8 +103,29 @@ object SettingsScreenBuilder {
             // SEZIONE 1: CONFIGURAZIONE COMPLETA eMule (eD2K / KAD)
             // =================================================================
             addView(UiComponents.sectionTitle(activity, "1. Impostazioni Complete eMule (eD2K & KAD)"))
-            val emuleTcp = UiComponents.styledEditText(activity, prefs.getString("emule_tcp", "4662") ?: "4662")
-            val emuleUdp = UiComponents.styledEditText(activity, prefs.getString("emule_udp", "4672") ?: "4672")
+
+            // FIX KAD-15: le porte vengono ora realmente applicate: la porta TCP
+            // finisce nell'HELLO dei peer e nel HELLO Kad, la porta UDP binda il
+            // socket Kad e cambiarla riavvia il nodo KAD mantenendo i contatti.
+            addView(
+                UiComponents.infoLabel(
+                    activity,
+                    "Porte reali del client: la TCP va dichiarata ai peer (eMule/KAD), " +
+                        "la UDP e' la porta di ascolto del nodo KAD. Cambiarle riavvia KAD al volo."
+                )
+            )
+            // Le proposte partono dai valori ATTUALMENTE attivi nel motore, non dai
+            // default fissi: cosi' il campo mostra sempre la verita' della rete.
+            val savedTcp = prefs.getString("emule_tcp", null)?.toIntOrNull()
+            val savedUdp = prefs.getString("emule_udp", null)?.toIntOrNull()
+            val emuleTcp = UiComponents.styledEditText(
+                activity,
+                (savedTcp ?: Ed2kNetConfig.tcpPort).toString()
+            )
+            val emuleUdp = UiComponents.styledEditText(
+                activity,
+                (savedUdp ?: Ed2kNetConfig.udpPort).toString()
+            )
             val emuleMaxSources = UiComponents.styledEditText(activity, prefs.getString("emule_max_sources", "1500") ?: "1500")
             val emuleMaxConn = UiComponents.styledEditText(activity, prefs.getString("emule_max_conn", "500") ?: "500")
             val emuleDlLimit = UiComponents.styledEditText(activity, prefs.getString("emule_dl_limit", "0") ?: "0")
@@ -167,7 +190,7 @@ object SettingsScreenBuilder {
             }
             addView(chkUtDht)
             addView(chkUtSequential)
-            
+
             val defaultTrackersText = """
                 udp://tracker.opentrackr.org:1337/announce
                 udp://open.stealth.si:80/announce
@@ -227,12 +250,23 @@ object SettingsScreenBuilder {
             addView(chkIrcSsl)
 
             addView(UiComponents.compactButton(activity, "SALVA TUTTE LE CONFIGURAZIONI (eMule / uTorrent / mIRC)", "#0284C7") {
+                // FIX KAD-15: validazione delle porte PRIMA di salvare. Accettabili
+                // solo 1024-65535: sotto 1024 serve root e i valori tipo "80" o
+                // "99999" finirebbero silenziosamente ignorati dal motore.
+                val tcp = emuleTcp.text.toString().trim().toIntOrNull() ?: Ed2kNetConfig.tcpPort
+                val udp = emuleUdp.text.toString().trim().toIntOrNull() ?: Ed2kNetConfig.udpPort
+                val validTcp = tcp.coerceIn(1024, 65535)
+                val validUdp = udp.coerceIn(1024, 65535)
+
+                val portWarnings = mutableListOf<String>()
+                if (tcp !in 1024..65535) portWarnings.add("TCP riportata a $validTcp")
+                if (udp !in 1024..65535) portWarnings.add("UDP riportata a $validUdp")
+
                 prefs.edit()
                     .putInt("search_lang_pref", langSpinner.selectedItemPosition)
                     .putString("custom_torrent_sites", torrentSitesInput.text.toString().trim())
-                    .putString("emule_tcp", emuleTcp.text.toString().trim())
-                    .putString("emule_udp", emuleUdp.text.toString().trim())
-                    .putString("ut_custom_trackers", utTrackersInput.text.toString().trim())
+                    .putString("emule_tcp", validTcp.toString())
+                    .putString("emule_udp", validUdp.toString())
                     .putString("emule_max_sources", emuleMaxSources.text.toString().trim())
                     .putString("emule_max_conn", emuleMaxConn.text.toString().trim())
                     .putString("emule_dl_limit", emuleDlLimit.text.toString().trim())
@@ -247,6 +281,7 @@ object SettingsScreenBuilder {
                     .putString("ut_ul_limit", utUlLimit.text.toString().trim())
                     .putBoolean("ut_dht", chkUtDht.isChecked)
                     .putBoolean("ut_seq", chkUtSequential.isChecked)
+                    .putString("ut_custom_trackers", utTrackersInput.text.toString().trim())
                     .putString("irc_nick", ircNick.text.toString().trim())
                     .putString("irc_port", ircPort.text.toString().trim())
                     .putString("irc_proxy_host", ircProxyHost.text.toString().trim())
@@ -255,7 +290,23 @@ object SettingsScreenBuilder {
                     .putBoolean("irc_block_ctcp", chkIrcBlockCtcp.isChecked)
                     .putBoolean("irc_ssl", chkIrcSsl.isChecked)
                     .apply()
-                Toast.makeText(activity, "Tutte le impostazioni sono state salvate!", Toast.LENGTH_SHORT).show()
+
+                // FIX KAD-15: le porte arrivano DAVVERO al motore. Se KAD e' attivo
+                // viene riavviato sulla nuova porta UDP (i contatti imparati si
+                // mantengono); la porta TCP entra in vigore dal prossimo HELLO.
+                val manager = Ed2kKadManager.current()
+                if (manager != null) {
+                    val logs = StringBuilder()
+                    manager.applyPortConfig(validTcp, validUdp) { msg -> logs.append(msg).append('\n') }
+                    Toast.makeText(activity, logs.toString().trim(), Toast.LENGTH_LONG).show()
+                }
+
+                val message = if (portWarnings.isEmpty()) {
+                    "Tutte le impostazioni sono state salvate! Porte applicate: TCP $validTcp / UDP $validUdp"
+                } else {
+                    "Salvate (avviso: ${portWarnings.joinToString(", ")})"
+                }
+                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             })
         }
     }
