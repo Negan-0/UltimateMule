@@ -5,12 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -20,17 +18,46 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.RandomAccessFile
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
+
+/**
+ * FIX KAD-15: porte TCP/UDP realmente configurabili. Prima erano costanti
+ * hardcoded (4662/4672) sparpagnate nel codice: il campo esisteva nelle
+ * impostazioni ma non veniva letto da nessuno. Ora:
+ *  - la porta UDP binda il socket Kad (KadClient.start);
+ *  - la porta TCP va nell'HELLO eD2K dei peer e nell'HELLO Kad;
+ *  - cambiarle dalle impostazioni riavvia il nodo Kad al volo.
+ * Valori fuori range vengono riportati nel range valido (1024-65535).
+ */
+object Ed2kNetConfig {
+    const val DEFAULT_TCP_PORT = 4662
+    const val DEFAULT_UDP_PORT = 4672
+
+    @Volatile
+    var tcpPort: Int = DEFAULT_TCP_PORT
+        private set
+
+    @Volatile
+    var udpPort: Int = DEFAULT_UDP_PORT
+        private set
+
+    /** Applica (clampando in un range valido) e ritorna true se qualcosa e' cambiato. */
+    fun apply(tcp: Int, udp: Int): Boolean {
+        val newTcp = tcp.coerceIn(1024, 65535)
+        val newUdp = udp.coerceIn(1024, 65535)
+        val changed = newTcp != tcpPort || newUdp != udpPort
+        tcpPort = newTcp
+        udpPort = newUdp
+        return changed
+    }
+}
 
 /**
  * Un trasferimento eMule. Ogni file ha il suo stato: prima esisteva un unico
@@ -58,6 +85,12 @@ data class Ed2kTransfer(
  * Completamente separato dal motore BitTorrent.
  */
 class Ed2kKadManager(private val configDir: File) {
+
+    init {
+        // FIX KAD-15: le impostazioni devono poter raggiungere l'istanza attiva
+        // del motore (per riavviare KAD sulle nuove porte) anche dalla UI.
+        activeManager = this
+    }
 
     data class Ed2kServer(
         val ip: String,
@@ -91,6 +124,12 @@ class Ed2kKadManager(private val configDir: File) {
         val activeServers = java.util.concurrent.ConcurrentHashMap<String, Ed2kServer>()
         var activeKadNodesCount: Int = 0
         var isConnected: Boolean = false
+
+        /** FIX KAD-15: l'istanza attiva del motore, per applicare le impostazioni. */
+        @Volatile
+        private var activeManager: Ed2kKadManager? = null
+
+        fun current(): Ed2kKadManager? = activeManager
 
         private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val transferJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
@@ -128,7 +167,7 @@ class Ed2kKadManager(private val configDir: File) {
             Ed2kServer("85.17.116.222", 6082, "ed2k-rust", "Server Veloce Moderno", 75000, 1000000),
             Ed2kServer("212.83.184.152", 7111, "PeerBooter", "Server Europeo Rapido", 64000, 8900000),
             Ed2kServer("176.123.5.89", 4725, "eMule Sunrise", "Server Ricerca Globale", 55000, 7400000),
-            Ed2kServer("146.19.248.158", 4325, "Sharing-Devils No.1", "Server Fonti Complete", 50000, 1000000),
+            Ed2kServer("146.19.8.158", 4325, "Sharing-Devils No.1", "Server Fonti Complete", 50000, 1000000),
             Ed2kServer("143.246.192.192", 4232, "eMule-Nordic", "Server Europeo", 50000, 200000),
             Ed2kServer("5.45.85.226", 6584, "Astra eD2K Server", "Server Indice P2P", 47000, 6200000)
         )
@@ -146,7 +185,7 @@ class Ed2kKadManager(private val configDir: File) {
             synchronized(transfersLock) {
                 val current = _transfers.value
                 // Confronto case-insensitive: evita voci duplicate dello stesso file
-                // quando il link viene riavviato con l'hash in minuscolo/miuscolo.
+                // quando il link viene riavviato con l'hash in minuscolo/maiuscolo.
                 val key = transfer.md4Hash.uppercase()
                 val index = current.indexOfFirst { it.md4Hash.uppercase() == key }
                 val normalized = transfer.copy(md4Hash = key)
@@ -173,18 +212,18 @@ class Ed2kKadManager(private val configDir: File) {
             Ed2kLog.initDir(configDir.parentFile ?: configDir)
             synchronized(kadLock) {
                 if (kadClient == null || !kadClient!!.isConnected()) {
-                    val kadFile = File(configDir, "nodes.dat")
-                    if (kadFile.exists() && kadFile.length() > 0) {
-                        val client = kadClient ?: KadClient(configDir) { msg ->
-                            Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
-                            onLog(msg)
-                        }.also { kadClient = it }
-                        client.start(kadFile)
-                        activeKadNodesCount = client.contactCount()
-                    }
+                    // FIX KAD-14: il nodo riparte anche senza nodes.dat se esistono
+                    // contatti imparati (kad_contacts.dat) da una sessione precedente.
+                    val kadFile = File(configDir, "nodes.dat").takeIf { it.exists() && it.length() > 0L }
+                    val client = kadClient ?: KadClient(configDir) { msg ->
+                        Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
+                        onLog(msg)
+                    }.also { kadClient = it }
+                    client.start(kadFile)
+                    activeKadNodesCount = client.contactCount()
                 }
             }
-		}
+        }
 
         fun activeTransfers(): List<Ed2kTransfer> =
             _transfers.value.filter { !it.completed && it.error == null }
@@ -224,6 +263,34 @@ class Ed2kKadManager(private val configDir: File) {
             }
             if (deletePart) {
                 removed.forEach { try { it.partFile.delete() } catch (_: Exception) {} }
+            }
+        }
+    }
+
+    /**
+     * FIX KAD-15: applica le nuove porte. La porta TCP viene usata da subito dai
+     * nuovi collegamenti peer (nell'HELLO); la porta UDP richiede il riavvio
+     * del nodo Kad (il socket va ribindato), che qui avviene mantenendo i
+     * contatti imparati (KadClient.stop li salva, start li ricarica).
+     */
+    fun applyPortConfig(tcpPort: Int, udpPort: Int, onLog: (String) -> Unit) {
+        val changed = Ed2kNetConfig.apply(tcpPort, udpPort)
+        if (!changed) {
+            onLog("Porte invariate: TCP ${Ed2kNetConfig.tcpPort} / UDP ${Ed2kNetConfig.udpPort}")
+            return
+        }
+        onLog("Nuove porte: TCP ${Ed2kNetConfig.tcpPort} / UDP ${Ed2kNetConfig.udpPort}")
+
+        synchronized(kadLock) {
+            val client = kadClient
+            if (client != null) {
+                onLog("Riavvio del nodo Kad sulla nuova porta UDP ${Ed2kNetConfig.udpPort}...")
+                client.restart()
+                activeKadNodesCount = client.contactCount()
+                onLog(
+                    "Kad riavviato: ${client.verifiedCount()} nodi verificati " +
+                        "su $activeKadNodesCount in tabella"
+                )
             }
         }
     }
@@ -356,7 +423,7 @@ class Ed2kKadManager(private val configDir: File) {
                     val files = readLeInt(payload, 8)
                     if (users > 0) server.users = users
                     if (files > 0) server.files = files
-                    aliveKeys.add(key)
+					aliveKeys.add(key)
                 } catch (_: Exception) {
                 }
             }
@@ -412,7 +479,7 @@ class Ed2kKadManager(private val configDir: File) {
 
             for (rawUrl in urls) {
                 val url = rawUrl.trim()
-				if (url.isEmpty()) continue
+                if (url.isEmpty()) continue
                 try {
                     val request = Request.Builder()
                         .url(url)
@@ -427,31 +494,31 @@ class Ed2kKadManager(private val configDir: File) {
                             // codice 200 e prima veniva scritto dentro nodes.dat.
                             val contacts = KadNodesDat.parse(bytes)
                             if (contacts.isNotEmpty()) {
-							    val outFile = File(configDir, "nodes.dat")
-							    val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
-							    if (!outFile.exists() || contacts.size >= existingCount) {
-							        outFile.writeBytes(bytes)
-							        totalMergedNodes = contacts.size
-									onLog("Caricati ${contacts.size} nodi KAD da $url")
-							    } else {
-							        onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
-							    }
-							}
-						}
+                                val outFile = File(configDir, "nodes.dat")
+                                val existingCount = if (outFile.exists()) KadNodesDat.parse(outFile.readBytes()).size else 0
+                                if (!outFile.exists() || contacts.size >= existingCount) {
+                                    outFile.writeBytes(bytes)
+                                    totalMergedNodes = contacts.size
+                                    onLog("Caricati ${contacts.size} nodi KAD da $url")
+                                } else {
+                                    onLog("Ignorati ${contacts.size} nodi da $url (già presenti $existingCount nodi)")
+                                }
+                            }
+                        }
                     }
                 } catch (_: Exception) {}
             }
 
             // Avvio reale del nodo Kad: socket UDP, bootstrap verso i seed di
             // nodes.dat, tabella di routing e manutenzione.
-            val kadFile = File(configDir, "nodes.dat")
+            val kadFile = File(configDir, "nodes.dat").takeIf { it.exists() && it.length() > 0L }
             val client = synchronized(kadLock) {
                 kadClient ?: KadClient(configDir) { msg ->
                     Ed2kLog.log(msg)   // tutto il log KAD finisce anche su file
                     onLog(msg)
                 }.also { kadClient = it }
-			}
-            val seedCount = client.start(if (kadFile.exists()) kadFile else null)
+            }
+            val seedCount = client.start(kadFile)
 
             // FIX KAD-3: isConnected() ora conta solo i nodi che hanno RISPOSTO:
             // l'attesa qui sotto ha finalmente un senso vero.
@@ -488,7 +555,7 @@ class Ed2kKadManager(private val configDir: File) {
         val tokens = query.lowercase()
             .replace('.', ' ')
             .replace('_', ' ')
-			.split(' ')
+            .split(' ')
             .filter { it.isNotBlank() }
         if (tokens.isEmpty()) return emptyList()
 
@@ -518,8 +585,11 @@ class Ed2kKadManager(private val configDir: File) {
         }
     }
 
-    /** Ricerca delle fonti di un file sulla rete Kad. */
-    suspend fun searchKadSources(md4HashHex: String): List<Ed2kPeerSource> {
+    /**
+     * Ricerca delle fonti di un file sulla rete Kad.
+     * FIX: serve anche la dimensione del file, la richiesta 0x34 la richiede.
+     */
+    suspend fun searchKadSources(md4HashHex: String, fileSize: Long): List<Ed2kPeerSource> {
         val client = kadClient ?: return emptyList()
         if (!client.isConnected()) return emptyList()
 
@@ -527,7 +597,7 @@ class Ed2kKadManager(private val configDir: File) {
         if (hash.size != 16) return emptyList()
 
         return try {
-            client.searchSources(hash, 6_000).map { Ed2kPeerSource(it.ip, it.port) }
+            client.searchSources(hash, fileSize, 6_000).map { Ed2kPeerSource(it.ip, it.port) }
         } catch (_: Exception) {
             emptyList()
         }
@@ -613,10 +683,6 @@ class Ed2kKadManager(private val configDir: File) {
     }
 
     /**
-     * Avvia il download nativo di un link ed2k://|file|Nome|Dimensione|MD4Hash|/
-     * interrogando i server eD2K e i nodi per ottenere le fonti reali e creando il file .part in Temp.
-     */
-    /**
      * Avvia il download di un link ed2k, cercando le fonti su server e KAD.
      * Ogni file ha il suo job: avviarne un secondo non tocca il primo.
      */
@@ -661,7 +727,7 @@ class Ed2kKadManager(private val configDir: File) {
                 )
             )
             return
-		}
+        }
         // Gia' in corso: non si riavvia e non si cancella niente.
         if (transferJobs[md4Hash]?.isActive == true) return
 
@@ -688,7 +754,7 @@ class Ed2kKadManager(private val configDir: File) {
         }
         if (transferJobs.putIfAbsent(md4Hash, job) != null) {
             job.cancel()
-		}
+        }
         job.invokeOnCompletion {
             if (transferJobs[md4Hash] === job) transferJobs.remove(md4Hash)
         }
@@ -714,7 +780,9 @@ class Ed2kKadManager(private val configDir: File) {
                     it.copy(statusText = "Ricerca fonti su Server eD2K + Nodi KAD...")
                 }
 
-                val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash))
+                // FIX KAD-15: la ricerca fonti Kad ha bisogno della dimensione del
+                // file (la richiesta 0x34 la porta nel payload).
+                val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash, fileSize))
                     .distinctBy { "${it.ip}:${it.port}" }
 
                 val validSources = rawSources.filter { peer ->
@@ -757,11 +825,13 @@ class Ed2kKadManager(private val configDir: File) {
                                 val peerClient = Ed2kPeerClient(
                                     peerIp = peer.ip,
                                     peerPort = peer.port,
-                                    fileHash = hexToBytes(md4Hash),
+									fileHash = hexToBytes(md4Hash),
                                     fileSize = fileSize,
                                     partFile = partFile,
                                     clientHash = clientHash,
-                                    clientTcpPort = 4662,
+                                    // FIX KAD-15: la porta TCP dichiarata ai peer e'
+                                    // quella configurata nelle impostazioni.
+                                    clientTcpPort = Ed2kNetConfig.tcpPort,
                                     onStatus = { downloadedBytes, speed, message ->
                                         launch {
                                             stateMutex.withLock {
@@ -827,7 +897,7 @@ class Ed2kKadManager(private val configDir: File) {
                 // FIX D20: il file si dichiara completo SOLO quando il peer ha davvero
                 // scaricato tutto (ok = done.all). Niente più "Completato" con file di zeri.
                 if (finalFile.exists()) finalFile.delete()
-				val renamed = partFile.renameTo(finalFile)
+                val renamed = partFile.renameTo(finalFile)
                 update(md4Hash) {
                     if (renamed && finalFile.exists()) {
                         it.copy(
@@ -876,7 +946,7 @@ class Ed2kKadManager(private val configDir: File) {
             val pkt9A = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
                 put(0xE3.toByte())
                 put(0x9A.toByte())
-				put(hashBytes)
+                put(hashBytes)
             }.array()
 
             val pkt94 = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -963,7 +1033,7 @@ class Ed2kKadManager(private val configDir: File) {
 
     private fun hexToBytes(hex: String): ByteArray {
         val clean = hex.trim()
-		if (clean.length < 32) return ByteArray(16)
+        if (clean.length < 32) return ByteArray(16)
         return ByteArray(16) { i ->
             clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
         }
@@ -1134,10 +1204,10 @@ class Ed2kKadManager(private val configDir: File) {
 
     private fun parseServerMetBinary(bytes: ByteArray): List<Ed2kServer> {
         val result = mutableListOf<Ed2kServer>()
-		if (bytes.size < 5) return result
+        if (bytes.size < 5) return result
 
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val header = buf.get().toInt() and 0xFF
+		val header = buf.get().toInt() and 0xFF
         if (header != 0x0E && header != 0xE0) return result
 
         val serverCount = buf.int
@@ -1188,7 +1258,7 @@ class Ed2kKadManager(private val configDir: File) {
                 if (buf.remaining() < strLen) return false
                 val strBytes = ByteArray(strLen)
                 buf.get(strBytes)
-				val value = String(strBytes, Charsets.UTF_8)
+                val value = String(strBytes, Charsets.UTF_8)
                 if (tagId == 0x01) server.name = value
                 else if (tagId == 0x0B) server.description = value
             }
@@ -1204,17 +1274,5 @@ class Ed2kKadManager(private val configDir: File) {
             else -> return false
         }
         return true
-    }
-
-    private fun parseNodesDatCount(bytes: ByteArray): Int {
-        if (bytes.size < 8) return 0
-        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val firstInt = buf.int
-        return if (firstInt == 0 && bytes.size >= 12) {
-            buf.int
-            buf.int.coerceIn(0, 150000)
-        } else {
-            firstInt.coerceIn(0, 150000)
-        }
     }
 }
