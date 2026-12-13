@@ -24,6 +24,7 @@ object FilesVlcScreenBuilder {
 
     /** Firma dell'ultimo elenco disegnato: evita di ricostruire le righe a ogni tick. */
     private var lastEd2kSignature = ""
+    private var lastCompletedCount = -1
 
     var activeDownloadBoxInFiles: LinearLayout? = null
     lateinit var activeDownloadTitleInFiles: TextView
@@ -33,6 +34,7 @@ object FilesVlcScreenBuilder {
 
     fun build(activity: MainActivity): LinearLayout {
         lastEd2kSignature = ""
+        lastCompletedCount = -1
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
 
@@ -128,11 +130,19 @@ object FilesVlcScreenBuilder {
     }
 
     /**
-     * Disegna TUTTI i trasferimenti eMule: ognuno ha il suo stato e il suo file,
-     * quindi avviare un secondo download non fa sparire il primo dall'elenco.
+     * Mostra solo i trasferimenti eMule non ancora completati;
+     * quando un file finisce, passa automaticamente nell'Archivio File Completati.
      */
     fun updateEd2kTransfers(activity: MainActivity, list: List<Ed2kTransfer>) {
-        if (list.isEmpty()) {
+        val completedCount = list.count { it.completed }
+        if (completedCount != lastCompletedCount) {
+            lastCompletedCount = completedCount
+            refreshFiles(activity)
+        }
+
+        val pendingTransfers = list.filter { !it.completed }
+
+        if (pendingTransfers.isEmpty()) {
             activeEd2kTitleInFiles.text = "Nessun trasferimento eMule attivo."
             if (::activeEd2kProgressInFiles.isInitialized) {
                 activeEd2kProgressInFiles.progress = 0
@@ -144,37 +154,35 @@ object FilesVlcScreenBuilder {
             return
         }
 
-        val countActive = list.count { !it.completed && it.error == null }
-        val totalSpeed = list.sumOf { it.speedKbps }
+        val countActive = pendingTransfers.count { it.error == null }
+        val totalSpeed = pendingTransfers.sumOf { it.speedKbps }
 
-        // Intestazione sintetica (non ripete più il nome del file)
         activeEd2kTitleInFiles.text = if (countActive > 0) {
             "Download attivi: $countActive | Velocità totale: $totalSpeed KB/s"
         } else {
-            "${list.size} file in elenco: trasferimenti completati o in pausa"
-        }
-        if (::activeEd2kProgressInFiles.isInitialized) {
-            val active = list.firstOrNull { !it.completed && it.error == null }
-            activeEd2kProgressInFiles.progress = active?.progressPercent ?: 100
+            "${pendingTransfers.size} file in elenco: in pausa o in attesa"
         }
 
-        val signature = list.joinToString("|") {
+        if (::activeEd2kProgressInFiles.isInitialized) {
+            val active = pendingTransfers.firstOrNull { it.error == null }
+            activeEd2kProgressInFiles.progress = active?.progressPercent ?: 0
+        }
+
+        val signature = pendingTransfers.joinToString("|") {
             "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}:${it.speedKbps}"
         }
         if (signature == lastEd2kSignature) return
         lastEd2kSignature = signature
 
         activeEd2kPreviewHolder.removeAllViews()
-        list.forEach { transfer ->
-            val finalFile = transfer.finalFile
+        pendingTransfers.forEach { transfer ->
             val partFile = transfer.partFile
 
             val label = buildString {
-                append(if (transfer.completed) "COMPLETATO " else "${transfer.progressPercent}% ")
                 append(transfer.fileName)
                 append("\nStato: ")
                 append(transfer.statusText)
-                if (!transfer.completed && transfer.error == null) {
+                if (transfer.error == null) {
                     append(" | ${transfer.speedKbps} KB/s | Fonti: ${transfer.activeSources}")
                 }
             }
@@ -199,11 +207,7 @@ object FilesVlcScreenBuilder {
                 orientation = LinearLayout.HORIZONTAL
             }
 
-            if (transfer.completed && finalFile != null) {
-                buttons.addView(UiComponents.compactRowButton(activity, "APRI", "#16A34A", 1f) {
-                    UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, finalFile)
-                })
-            } else if (partFile.exists() && partFile.length() > 0L) {
+            if (partFile.exists() && partFile.length() > 0L) {
                 buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
                     UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, partFile)
                 })
@@ -246,8 +250,6 @@ object FilesVlcScreenBuilder {
         }
 
         allFiles.forEach { file ->
-            val isPart = file.parentFile?.name == "Temp" || file.name.endsWith(".part")
-            val statusBadge = if (isPart) "TEMP (.PART)" else "INCOMING"
             val ext = file.extension.uppercase().ifBlank { "FILE" }
 
             val rowCard = LinearLayout(activity).apply {
@@ -270,7 +272,7 @@ object FilesVlcScreenBuilder {
             })
 
             rowCard.addView(TextView(activity).apply {
-                text = "$statusBadge  |  ${file.length() / 1024} KB"
+                text = "INCOMING  |  ${file.length() / 1024} KB"
                 textSize = 11f
                 setTextColor(Color.parseColor("#9CA3AF"))
                 setPadding(0, 4, 0, 8)
