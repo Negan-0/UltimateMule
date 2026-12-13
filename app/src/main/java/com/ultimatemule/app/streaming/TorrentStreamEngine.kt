@@ -497,7 +497,7 @@ class TorrentStreamEngine(private val context: Context) {
         val wanted = status.totalWanted()
         val done = status.totalWantedDone()
         val byteComplete = wanted > 0L && done >= wanted
-        val engineComplete = status.isFinished && status.progress >= 0.999f
+        val engineComplete = status.isFinished && status.progress() >= 0.999f
         return byteComplete || engineComplete
     }
 
