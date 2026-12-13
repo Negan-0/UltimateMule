@@ -1,8 +1,6 @@
 package com.ultimatemule.app
 
 import android.app.Activity
-import android.app.AlertDialog
-import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -11,19 +9,19 @@ import android.os.StrictMode
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.Button
 import com.ultimatemule.app.ed2k.Ed2kKadManager
 import com.ultimatemule.app.irc.IrcXdccEngine
 import com.ultimatemule.app.player.VlcPlayerManager
 import com.ultimatemule.app.search.GlobalSearchEngine
 import com.ultimatemule.app.service.P2PEngineService
 import com.ultimatemule.app.streaming.TorrentStreamEngine
-import com.ultimatemule.app.streaming.TorrentStreamState
+import com.ultimatemule.app.ui.ArchiveScreenBuilder
 import com.ultimatemule.app.ui.OnboardingWizard
 import com.ultimatemule.app.ui.SettingsScreenBuilder
 import com.ultimatemule.app.ui.UiComponents
@@ -41,12 +39,13 @@ class MainActivity : Activity() {
     // Contenitore Scroll Principale
     private lateinit var contentScroll: ScrollView
 
-    // Le 6 Sezioni UI
+    // Le 7 Sezioni UI
     private lateinit var screenNetworks: LinearLayout
     private lateinit var screenSearch: LinearLayout
     private lateinit var screenTorrent: LinearLayout
     private lateinit var screenIrc: LinearLayout
     private lateinit var screenFilesVlc: LinearLayout
+    private lateinit var screenArchive: LinearLayout
     private lateinit var screenSettings: LinearLayout
 
     private val navItems = mutableListOf<LinearLayout>()
@@ -114,12 +113,13 @@ class MainActivity : Activity() {
             setPadding(22, 16, 22, 28)
         }
 
-        // Istanziamo le 6 schermate
+        // Istanziamo le 7 schermate
         screenNetworks = com.ultimatemule.app.ui.NetworksScreenBuilder.build(this)
         screenSearch = com.ultimatemule.app.ui.SearchScreenBuilder.build(this)
         screenTorrent = com.ultimatemule.app.ui.TorrentScreenBuilder.build(this)
         screenIrc = com.ultimatemule.app.ui.IrcScreenBuilder.build(this)
         screenFilesVlc = com.ultimatemule.app.ui.FilesVlcScreenBuilder.build(this)
+        screenArchive = ArchiveScreenBuilder.build(this)
         screenSettings = SettingsScreenBuilder.build(this)
 
         contentHolder.addView(screenNetworks)
@@ -127,6 +127,7 @@ class MainActivity : Activity() {
         contentHolder.addView(screenTorrent)
         contentHolder.addView(screenIrc)
         contentHolder.addView(screenFilesVlc)
+        contentHolder.addView(screenArchive)
         contentHolder.addView(screenSettings)
 
         contentScroll.addView(contentHolder)
@@ -143,7 +144,8 @@ class MainActivity : Activity() {
             R.drawable.ic_search to "Cerca",
             R.drawable.ic_torrent to "Torrent",
             R.drawable.ic_irc to "mIRC",
-            R.drawable.ic_transfers to "File & VLC",
+            R.drawable.ic_transfers to "Download",
+            R.drawable.ic_nav_archive to "Archivio",
             R.drawable.ic_settings to "Opzioni"
         )
         tabs.forEachIndexed { idx, pair ->
@@ -182,7 +184,8 @@ class MainActivity : Activity() {
         screenTorrent.visibility = if (index == 2) View.VISIBLE else View.GONE
         screenIrc.visibility = if (index == 3) View.VISIBLE else View.GONE
         screenFilesVlc.visibility = if (index == 4) View.VISIBLE else View.GONE
-        screenSettings.visibility = if (index == 5) View.VISIBLE else View.GONE
+        screenArchive.visibility = if (index == 5) View.VISIBLE else View.GONE
+        screenSettings.visibility = if (index == 6) View.VISIBLE else View.GONE
 
         navItems.forEachIndexed { idx, layout ->
             val icon = layout.getChildAt(0) as ImageView
@@ -202,6 +205,8 @@ class MainActivity : Activity() {
 
         if (index == 4) {
             com.ultimatemule.app.ui.FilesVlcScreenBuilder.refreshFiles(this)
+        } else if (index == 5) {
+            ArchiveScreenBuilder.refreshFiles(this)
         }
     }
 
