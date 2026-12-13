@@ -1,6 +1,5 @@
 package com.ultimatemule.app.ui
 
-import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.view.View
@@ -30,7 +29,6 @@ object FilesVlcScreenBuilder {
     lateinit var activeDownloadTitleInFiles: TextView
     lateinit var activeDownloadProgressInFiles: ProgressBar
     lateinit var activeDownloadPreviewHolderInFiles: LinearLayout
-    lateinit var filesListContainer: LinearLayout
 
     fun build(activity: MainActivity): LinearLayout {
         lastEd2kSignature = ""
@@ -81,23 +79,6 @@ object FilesVlcScreenBuilder {
             activeEd2kBoxInFiles?.addView(activeEd2kPreviewHolder)
             activeEd2kBoxInFiles?.addView(ed2kCtrlRow)
             addView(activeEd2kBoxInFiles)
-
-            addView(
-                UiComponents.sectionTitle(
-                    activity,
-                    "Archivio File Completati"
-                )
-            )
-
-            addView(UiComponents.compactButton(activity, "AGGIORNA ELENCO FILE", "#2563EB") {
-                refreshFiles(activity)
-            })
-
-            filesListContainer = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, 10, 0, 0)
-            }
-            addView(filesListContainer)
         }
     }
 
@@ -131,7 +112,7 @@ object FilesVlcScreenBuilder {
 
     /**
      * Mostra solo i trasferimenti eMule non ancora completati;
-     * quando un file finisce, passa automaticamente nell'Archivio File Completati.
+     * quando un file finisce, sparisce da qui e aggiorna la scheda Archivio.
      */
     fun updateEd2kTransfers(activity: MainActivity, list: List<Ed2kTransfer>) {
         val completedCount = list.count { it.completed }
@@ -234,75 +215,6 @@ object FilesVlcScreenBuilder {
     }
 
     fun refreshFiles(activity: MainActivity) {
-        filesListContainer.removeAllViews()
-        val base = File(UiComponents.getBaseMulePath(activity))
-        val incomingFiles = File(base, "Incoming")
-            .walkTopDown()
-            .filter { it.isFile }
-            .toList()
-
-        val allFiles = incomingFiles
-            .sortedByDescending { it.lastModified() }
-
-        if (allFiles.isEmpty()) {
-            filesListContainer.addView(UiComponents.infoLabel(activity, "Nessun file presente in Incoming."))
-            return
-        }
-
-        allFiles.forEach { file ->
-            val ext = file.extension.uppercase().ifBlank { "FILE" }
-
-            val rowCard = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#1C212B"))
-                setPadding(20, 16, 20, 16)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                lp.setMargins(0, 0, 0, 12)
-                layoutParams = lp
-            }
-
-            rowCard.addView(TextView(activity).apply {
-                text = "[$ext]  ${file.name}"
-                textSize = 13f
-                setTextColor(Color.WHITE)
-                setTypeface(null, Typeface.BOLD)
-            })
-
-            rowCard.addView(TextView(activity).apply {
-                text = "INCOMING  |  ${file.length() / 1024} KB"
-                textSize = 11f
-                setTextColor(Color.parseColor("#9CA3AF"))
-                setPadding(0, 4, 0, 8)
-            })
-
-            val btnRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            btnRow.addView(UiComponents.compactRowButton(activity, "APRI", "#16A34A", 1f) {
-                UiComponents.openFileDirectly(activity, activity.vlcManager, file)
-            })
-            btnRow.addView(UiComponents.compactRowButton(activity, "ELIMINA", "#991B1B", 1f) {
-                confirmAndDeleteFile(activity, file)
-            })
-
-            rowCard.addView(btnRow)
-            filesListContainer.addView(rowCard)
-        }
-    }
-
-    private fun confirmAndDeleteFile(activity: MainActivity, file: File) {
-        AlertDialog.Builder(activity)
-            .setTitle("Elimina File")
-            .setMessage("Eliminare definitivamente:\n${file.name}?")
-            .setPositiveButton("ELIMINA") { _, _ ->
-                activity.vlcManager.stopAndDetach()
-                if (file.delete()) Toast.makeText(activity, "Eliminato", Toast.LENGTH_SHORT).show()
-                refreshFiles(activity)
-            }
-            .setNegativeButton("Annulla", null)
-            .show()
+        ArchiveScreenBuilder.refreshFiles(activity)
     }
 }
