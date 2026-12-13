@@ -41,47 +41,76 @@ object ArchiveScreenBuilder {
         val incomingFiles = File(base, "Incoming")
             .walkTopDown()
             .filter { it.isFile }
+            .sortedByDescending { it.lastModified() }
             .toList()
+
         val tempFiles = File(base, "Temp")
             .walkTopDown()
             .filter { it.isFile }
+            .sortedByDescending { it.lastModified() }
             .toList()
 
-        val allFiles = (incomingFiles + tempFiles)
-            .sortedByDescending { it.lastModified() }
-
-        if (allFiles.isEmpty()) {
+        if (incomingFiles.isEmpty() && tempFiles.isEmpty()) {
             archiveListContainer.addView(
                 UiComponents.infoLabel(activity, "Nessun file presente in Incoming o Temp.")
             )
             return
         }
 
-        allFiles.forEach { file ->
-            val isTemp = file.parentFile?.name == "Temp" || file.name.endsWith(".part")
-            val statusBadge = if (isTemp) "TEMP (.PART)" else "INCOMING"
-            val ext = file.extension.uppercase().ifBlank { "FILE" }
-
-            val rowCard = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#1C212B"))
-                setPadding(20, 16, 20, 16)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                lp.setMargins(0, 0, 0, 12)
-                layoutParams = lp
+        if (incomingFiles.isNotEmpty()) {
+            archiveListContainer.addView(
+                TextView(activity).apply {
+                    text = "FILE COMPLETATI (${incomingFiles.size})"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#4ADE80"))
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(0, 6, 0, 8)
+                }
+            )
+            incomingFiles.forEach { file ->
+                archiveListContainer.addView(createFileCard(activity, file, isTemp = false))
             }
+        }
 
-            rowCard.addView(TextView(activity).apply {
+        if (tempFiles.isNotEmpty()) {
+            archiveListContainer.addView(
+                TextView(activity).apply {
+                    text = "INCOMPLETI IN TEMP (${tempFiles.size})"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#38BDF8"))
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(0, 14, 0, 8)
+                }
+            )
+            tempFiles.forEach { file ->
+                archiveListContainer.addView(createFileCard(activity, file, isTemp = true))
+            }
+        }
+    }
+
+    private fun createFileCard(activity: MainActivity, file: File, isTemp: Boolean): LinearLayout {
+        val statusBadge = if (isTemp) "TEMP (.PART)" else "INCOMING"
+        val ext = file.extension.uppercase().ifBlank { "FILE" }
+
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1C212B"))
+            setPadding(20, 16, 20, 16)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 12)
+            layoutParams = lp
+
+            addView(TextView(activity).apply {
                 text = "[$ext]  ${file.name}"
                 textSize = 13f
                 setTextColor(Color.WHITE)
                 setTypeface(null, Typeface.BOLD)
             })
 
-            rowCard.addView(TextView(activity).apply {
+            addView(TextView(activity).apply {
                 text = "$statusBadge  |  ${file.length() / 1024} KB"
                 textSize = 11f
                 setTextColor(Color.parseColor("#9CA3AF"))
@@ -108,8 +137,7 @@ object ArchiveScreenBuilder {
                 confirmAndDeleteFile(activity, file)
             })
 
-            rowCard.addView(btnRow)
-            archiveListContainer.addView(rowCard)
+            addView(btnRow)
         }
     }
 
