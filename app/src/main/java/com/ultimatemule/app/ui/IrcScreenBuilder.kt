@@ -217,7 +217,10 @@ object IrcScreenBuilder {
         val customNick = prefs.getString("irc_nick", "")?.takeIf { it.isNotBlank() }
             ?: ("Mule" + (1000..9999).random())
         val useSsl = prefs.getBoolean("irc_ssl", false)
-        val port = if (useSsl) 6697 else (prefs.getString("irc_port", "6667")?.toIntOrNull() ?: 6667)
+        // FIX IRC-1: la porta salvata puo' essere vuota/rotta ("", "0", lettere):
+        // toIntOrNull() la butta via e l'engine parte con la catena di fallback
+        // (6697 SSL -> 6667 -> 7000 -> 6660) invece di collegarsi a "server:0".
+        val port = prefs.getString("irc_port", "6667")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val ipCloak = prefs.getBoolean("irc_ip_cloak", true)
         val blockCtcp = prefs.getBoolean("irc_block_ctcp", true)
         val proxyHost = prefs.getString("irc_proxy_host", "") ?: ""
