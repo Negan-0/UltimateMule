@@ -26,6 +26,14 @@ import javax.net.ssl.X509TrustManager
 /**
  * Motore mIRC + XDCC con Protezione/Offuscamento IP (+x/+i Cloaking, Anti-CTCP Leak, Proxy SOCKS5 e SSL).
  * Coda di scrittura rigorosamente sequenziale (FIFO) per evitare il rifiuto dell'handshake dai server IRC.
+ *
+ * FIX IRC-1 (porta 0): la porta arrivava non inizializzata/vuota dalle impostazioni e il socket
+ * tentava di collegarsi a "server:0" — connessione sempre fallita dopo 15 s. Ora la porta e'
+ * validata e, se non usabile, si prova una catena di fallback per trovare quella aperta.
+ * FIX IRC-2 (fallback): catena 6697-TLS (se SSL attivo) -> 6667 -> 7000 -> 6660; ogni tentativo
+ * e' registrato nel log con il motivo dell'eventuale fallimento.
+ * FIX IRC-3 (timeout): 15 s per tentativo, e alla fine il messaggio dice QUANTE porte sono state
+ * provate e perche', invece del solo "failed Port (0)".
  */
 class IrcXdccEngine(
     val server: String,
@@ -70,6 +78,10 @@ class IrcXdccEngine(
     companion object {
         val sharedChannelPacks: MutableMap<String, ChannelPackItem> =
             Collections.synchronizedMap(linkedMapOf())
+
+        /** FIX IRC-1/2: catena di porte di fallback provate in ordine. */
+        private val PORT_FALLBACKS = intArrayOf(6667, 6697, 7000, 6660)
+        private const val CONNECT_TIMEOUT_MS = 15_000
     }
 
     sealed class Event {
@@ -107,6 +119,10 @@ class IrcXdccEngine(
     private var isRegisteredOnServer: Boolean = false
     private var listedChannelCount = 0
 
+    /** FIX IRC-1/2: porta su cui la connessione e' AVVENUTA davvero (per log e riconnessione). */
+    var connectedPort: Int = 0
+        private set
+
     val joinedChannels = linkedSetOf<String>()
     var currentChannel: String? = null
         private set
@@ -120,26 +136,60 @@ class IrcXdccEngine(
         outgoingQueue = Channel(Channel.UNLIMITED)
 
         connectionJob = scope.launch(Dispatchers.IO) {
+            var lastError: String = "nessun tentativo"
             try {
+                // FIX IRC-1/2: la porta richiesta e la catena di fallback.
+                // Una porta richiesta valida viene provata per prima; se non
+                // accetta la connessione si passa alle altre. L'SSL si prova
+                // solo dove richiesto (e su 6697).
+                val wanted = if (port in 1..65535) port else 0
+                val chain = buildList {
+                    if (wanted > 0) add(wanted)
+                    PORT_FALLBACKS.filter { it != wanted }.forEach { add(it) }
+                }
+
                 val proxyInfo = if (socksProxyHost.isNotBlank() && socksProxyPort > 0) {
                     " tramite Proxy SOCKS5 ($socksProxyHost:$socksProxyPort)"
                 } else {
-                    " (Scudo IP +ix pronto)"
+                    ""
                 }
-                emitLog("Connessione a $server:$port$proxyInfo...")
+                emitLog("Connessione a $server$proxyInfo: porte in cascata ${chain.joinToString("/")}...")
 
-                val rawSocket = createProtectedSocket()
-                socket = rawSocket
-                reader = rawSocket.getInputStream().bufferedReader(Charsets.UTF_8)
-                val outWriter = OutputStreamWriter(rawSocket.getOutputStream(), Charsets.UTF_8)
-                writer = outWriter
+                var connected = false
+                for ((index, candidatePort) in chain.withIndex()) {
+                    val tls = useSsl && candidatePort == 6697
+                    try {
+                        emitLog("Tentativo ${index + 1}/${chain.size}: $server:$candidatePort${if (tls) " (SSL)" else ""}...")
+                        val rawSocket = createProtectedSocket(candidatePort, tls)
+                        socket = rawSocket
+                        connectedPort = candidatePort
+                        reader = rawSocket.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val outWriter = OutputStreamWriter(rawSocket.getOutputStream(), Charsets.UTF_8)
+                        writer = outWriter
+                        connected = true
+                        break
+                    } catch (e: Exception) {
+                        lastError = "${candidatePort}: ${e.message ?: e.javaClass.simpleName}"
+                        emitLog("Porta $candidatePort non accettata (${e.message ?: e.javaClass.simpleName})")
+                        try { socket?.close() } catch (_: Exception) {}
+                        socket = null
+                    }
+                }
+
+                if (!connected) {
+                    emitLog("Impossibile collegarsi a $server: tutte le porte tentate. Ultimo errore: $lastError")
+                    events.tryEmit(Event.Disconnected("Connessione fallita (porte: ${chain.joinToString("/")})"))
+                    return@launch
+                }
+
+                emitLog("Collegato a $server:$connectedPort! Handshake IRC in corso...")
 
                 // Avvia il singolo consumer FIFO per garantire l'ordine rigoroso dei comandi RFC 2812
                 writerJob = launch(Dispatchers.IO) {
                     for (cmdLine in outgoingQueue) {
                         try {
-                            outWriter.write(cmdLine + "\r\n")
-                            outWriter.flush()
+                            writer?.write(cmdLine + "\r\n")
+                            writer?.flush()
                         } catch (e: Exception) {
                             break
                         }
@@ -156,10 +206,10 @@ class IrcXdccEngine(
                     handleLine(line)
                 }
             } catch (e: Exception) {
-                emitLog("Errore connessione IRC ($server:$port): ${e.message}")
+                emitLog("Errore connessione IRC ($server): ${e.message}")
             } finally {
                 writerJob?.cancel()
-                events.tryEmit(Event.Disconnected("Connessione terminata"))
+                events.tryEmit(Event.Disconnected("Connessione terminata ($server:$connectedPort)"))
             }
         }
     }
@@ -173,24 +223,28 @@ class IrcXdccEngine(
         }
     }
 
-    private fun createProtectedSocket(): Socket {
+    /**
+     * FIX IRC-2: la creazione del socket riceve la porta da provare e se usare
+     * TLS per questo tentativo. Il timeout di connessione e' 15 s per porta.
+     */
+    private fun createProtectedSocket(candidatePort: Int, tls: Boolean): Socket {
         val useProxy = socksProxyHost.isNotBlank() && socksProxyPort in 1..65535
         val baseSocket = if (useProxy) {
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksProxyHost.trim(), socksProxyPort))
             Socket(proxy).apply {
                 soTimeout = 0
                 keepAlive = true
-                connect(InetSocketAddress(server, port), 20_000)
+                connect(InetSocketAddress(server, candidatePort), CONNECT_TIMEOUT_MS)
             }
         } else {
             Socket().apply {
                 soTimeout = 0
                 keepAlive = true
-                connect(InetSocketAddress(server, port), 15_000)
+                connect(InetSocketAddress(server, candidatePort), CONNECT_TIMEOUT_MS)
             }
         }
 
-        return if (useSsl) {
+        return if (tls) {
             val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
                 override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -198,7 +252,7 @@ class IrcXdccEngine(
             })
             val sslContext = SSLContext.getInstance("TLS")
             sslContext.init(null, trustAllCerts, SecureRandom())
-            val sslSocket = sslContext.socketFactory.createSocket(baseSocket, server, port, true)
+            val sslSocket = sslContext.socketFactory.createSocket(baseSocket, server, candidatePort, true)
             sslSocket
         } else {
             baseSocket
@@ -343,6 +397,7 @@ class IrcXdccEngine(
                     sendRaw("MODE $activeNick +ix")
                     emitLog("Scudo Privacy IRC attivato: MODE $activeNick +ix")
                 }
+                emitLog("Registrazione completata su $server:$connectedPort (benvenuto $activeNick)")
                 events.tryEmit(Event.Connected(server, ipCloakMode))
                 autoJoinChannel?.takeIf { it.isNotBlank() }?.let { joinChannel(it) }
             }
@@ -483,10 +538,10 @@ class IrcXdccEngine(
 
         val parts = rest.split(' ').filter { it.isNotBlank() }
         val ipLong = parts.getOrNull(0)?.toLongOrNull() ?: return null
-        val port = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        val dccPort = parts.getOrNull(1)?.toIntOrNull() ?: return null
         val size = parts.getOrNull(2)?.toLongOrNull() ?: return null
 
-        return DccOffer(from, filename, longToIp(ipLong), port, size)
+        return DccOffer(from, filename, longToIp(ipLong), dccPort, size)
     }
 
     private fun longToIp(ipLong: Long): String {
@@ -592,4 +647,3 @@ class IrcXdccEngine(
         return IrcMessage(prefix, tokens.firstOrNull() ?: "", tokens.drop(1), trailing)
     }
 }
-        
