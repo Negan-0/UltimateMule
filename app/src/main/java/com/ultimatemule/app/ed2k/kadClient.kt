@@ -1562,15 +1562,28 @@ class KadClient(
         val targets = routing.probeCandidates(PROBE_PER_CYCLE, PROBE_RETRY_MS, System.currentTimeMillis())
         if (targets.isEmpty()) return
 
+        // FIX KAD-18: HELLO a chi non conosce la nostra chiave riceve dal nodo
+        // eMule un trattamento anti-spoofing (handshake a 3 vie con chiave
+        // ricevitore) che non portera' mai a una 0x19 diretta: il sorgente
+        // ufficiale 0.50a mostra che il BOOTSTRAP_REQ invece e' keyless e
+        // viene risposto sempre. Quindi: BOOTSTRAP come probe principale e
+        // HELLO come tentativo secondario (puo' comunque servire con i nodi
+        // che non implementano il controllo chiave, es. versioni < 8).
         val hello = buildHello(OP_HELLO_REQ)
         val bootstrap = buildPacket(OP_BOOTSTRAP_REQ, ByteArray(0))
         targets.forEach {
-            sendTracked(hello, it)
-            send(bootstrap, it)
+            sendTracked(bootstrap, it)
+            send(hello, it)
         }
+
+        // FIX KAD-18: il conteggio qui dentro era fuorviante: contava solo i
+        // verificati in TABElLA, non i vivi catturati senza ID (aliveAnon), e
+        // nei log sembrava che "niente funziona" mentre i bootstrap +1/+2/+3
+        // mostravano nodi VIVI che rispondevano. Ora il numero riflette tutta
+        // la rete viva attorno a noi.
         onLog(
-            "Kad: ping HELLO+BOOTSTRAP a ${targets.size} contatti non verificati " +
-                "(${routing.verifiedCount()}/${routing.size()} verificati)"
+            "Kad: ping BOOTSTRAP+HELLO a ${targets.size} contatti non verificati " +
+                "(vivi: ${verifiedCount()} su ${routing.size()} in tabella)"
         )
     }
 
@@ -1687,16 +1700,25 @@ class KadClient(
     /**
      * HELLO_REQ/HELLO_RES (0x11/0x19):
      * <ID 16><porta TCP 2><versione 1><tagcount 1><tag...>.
-     * Nessun tag: eMule manda 0xFC solo quando la porta interna differisce da
-     * quella esterna e 0xF2 quando e' firewalled, e nessuno dei due ci riguarda.
+     * FIX KAD-18: da SendMyDetails del sorgente eMule 0.50a si vede che i
+     * client veri aggiungono il tag TAG_KADMISCOPTIONS (0x07, int). Senza
+     * alcun tag il pacchetto e' legale, ma i nodi >= 0.49b trattano il tag
+     * come segnale "parlo il dialetto completo". MISC bit0=UDP firewalled,
+     * bit1=TCP firewalled, bit2=richiedo ACK: dichiariamo tutto aperto e
+     * NON chiediamo l'ACK (cosi' non aspettiamo 0x22 che non riceveremmo).
      * FIX KAD-15: la porta TCP e' quella configurata nelle impostazioni.
      */
     private fun buildHello(opcode: Int): ByteArray {
-        val payload = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+        val misc = 0 // non firewalled, niente richiesta ACK
+        val payload = ByteBuffer.allocate(20 + 8).order(ByteOrder.LITTLE_ENDIAN).apply {
             put(localId)
             putShort(Ed2kNetConfig.tcpPort.toShort())
             put(KAD_VERSION.toByte())
-            put(0.toByte()) // nessun tag
+            put(1.toByte()) // 1 tag: KADMISCOPTIONS
+            // tag: type 0x03 (int32) | 0x80 (nome corto) | id 0x07 | valore int32 LE
+            put(0x83.toByte())
+            put(0x07.toByte())
+            putInt(misc)
         }.array()
         return buildPacket(opcode, payload)
     }
@@ -1766,6 +1788,11 @@ class KadClient(
             "Kad: $failed richieste senza risposta" +
                 if (dead.isNotEmpty()) ", ${dead.size} nodi rimossi (totale ${routing.size()})" else ""
         )
+
+        // FIX KAD-18: nota di stato periodica che includes i vivi catturati
+        // senza ID (prima mancava del tutto e la riga sopra sembrava l'unica
+        // verita', facendo credere che KAD non funzionasse affatto).
+        onLog("Kad: rete viva attorno a noi: ${verifiedCount()} nodi (tabella: ${routing.size()})")
     }
 
     // ------------------------------------------------------------------ persistenza
@@ -1936,5 +1963,3 @@ internal fun ByteArray.toHex(): String {
     }
     return out.toString().uppercase()
 }
-    
- 
