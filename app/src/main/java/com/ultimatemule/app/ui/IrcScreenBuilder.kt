@@ -1,8 +1,18 @@
 package com.ultimatemule.app.ui
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.view.View
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.ViewGroup
@@ -30,17 +40,27 @@ object IrcScreenBuilder {
     private lateinit var ircServerInput: EditText
     private lateinit var btnIrcConnectToggle: Button
     private lateinit var ircActiveChannelsBanner: TextView
-    private lateinit var ircLogText: TextView
+    private lateinit var ircLogContainer: LinearLayout
     private lateinit var ircCommandInput: EditText
     private lateinit var ircProgressBar: ProgressBar
     private lateinit var ircProgressLabel: TextView
     private lateinit var ircChannelFilesContainer: LinearLayout
 
     private var isIrcConnectedState = false
+    /** FIX IRC-5: attivita' ospite (serve ai click sui link dopo la build). */
+    private var hostActivity: MainActivity? = null
+    /** FIX IRC-5: URL e link che i bot/canali scrivono in chat, notice o topic. */
+    private val linkRegex = Regex(
+        """(?:https?://|www\.|magnet:\?xt=urn:btih:|ed2k://\|file\|)[^\s<>"\x01-\x1f]+"""
+    )
+    /** FIX IRC-5: colori/grassetti IRC da ripulire prima di stampare la riga. */
+    private val ircFormattingRegex = Regex("""\x03\d{0,2}(,\d{1,2})?|[\x02\x0F\x16\x1D\x1F]""")
+    private const val MAX_LOG_ROWS = 16
     private val scannedChannels = mutableListOf<IrcXdccEngine.IrcChannelInfo>()
     private val discoveredChannelPacks = linkedMapOf<String, IrcXdccEngine.ChannelPackItem>()
 
     fun build(activity: MainActivity): LinearLayout {
+        hostActivity = activity
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
 
@@ -111,16 +131,16 @@ object IrcScreenBuilder {
             }
             addView(ircActiveChannelsBanner)
 
-            ircLogText = TextView(activity).apply {
-                text = "Console mIRC pronta. Lo scudo IP (+ix) viene attivato dopo la registrazione sul server."
-                textSize = 11f
-                typeface = Typeface.MONOSPACE
+            // FIX IRC-5: console a righe; le righe con URL (http/https/www, magnet,
+            // ed2k://) hanno il segmento link toccabile: browser / eMule / torrent.
+            ircLogContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.parseColor("#0B0E14"))
-                setTextColor(Color.parseColor("#4ADE80"))
                 setPadding(16, 14, 16, 14)
-                minLines = 7
+                minimumHeight = 180
             }
-            addView(ircLogText)
+            addView(ircLogContainer)
+            appendLog("Console mIRC pronta. Lo scudo IP (+ix) viene attivato dopo la registrazione sul server.")
 
             addView(UiComponents.sectionTitle(activity, "Barra Comandi mIRC"))
             val cmdRow = LinearLayout(activity).apply {
@@ -380,9 +400,99 @@ object IrcScreenBuilder {
         }
     }
 
+    /**
+     * FIX IRC-5: aggiunge una riga in console pulendo i codici colore IRC; se la riga
+     * contiene link, i segmenti diventano toccabili. Lungo-premere copia la riga.
+     */
     private fun appendLog(msg: String) {
-        val lines = (ircLogText.text.toString().split("\n") + msg).takeLast(14)
-        ircLogText.text = lines.joinToString("\n")
+        if (!::ircLogContainer.isInitialized) return
+        val clean = msg.replace(ircFormattingRegex, "").trim()
+        if (clean.isEmpty()) return
+        ircLogContainer.addView(buildLogRow(clean))
+        while (ircLogContainer.childCount > MAX_LOG_ROWS) ircLogContainer.removeViewAt(0)
+    }
+
+    private fun buildLogRow(text: String): TextView {
+        val row = TextView(ircLogContainer.context).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(0, 2, 0, 2)
+            movementMethod = LinkMovementMethod.getInstance()
+            setOnLongClickListener {
+                copyLogRowToClipboard(context, text)
+                true
+            }
+        }
+        val matches = linkRegex.findAll(text).distinctBy { it.range.first }.toList()
+        if (matches.isEmpty()) {
+            row.text = text
+            return row
+        }
+        val spannable = SpannableStringBuilder(text)
+        matches.forEach { match ->
+            // La punteggiatura finale (".", ")", "]") e' della frase, non del link
+            val url = match.value.trimEnd('.', ',', ';', ')', ']', '}')
+            if (url.length < 8) return@forEach
+            val start = match.range.first
+            spannable.setSpan(
+                LogLinkSpan(url),
+                start,
+                start + url.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        row.text = spannable
+        return row
+    }
+
+    /** Segmento toccabile del log: URL web, link ed2k:// o magnet:. */
+    private class LogLinkSpan(private val url: String) : ClickableSpan() {
+        override fun onClick(widget: View) {
+            openIrcLink(url)
+        }
+
+        override fun updateDrawState(ds: TextPaint) {
+            ds.color = Color.parseColor("#38BDF8")
+            ds.isUnderlineText = true
+        }
+    }
+
+    /** FIX IRC-5: il tocco sul link sceglie l'azione giusta per tipo di link. */
+    private fun openIrcLink(url: String) {
+        val activity = hostActivity ?: return
+        when {
+            url.startsWith("ed2k://", ignoreCase = true) -> {
+                val base = File(UiComponents.getBaseMulePath(activity))
+                activity.ed2kManager.startEd2kDownload(
+                    ed2kLink = url,
+                    tempDir = File(base, "Temp").apply { mkdirs() },
+                    incomingDir = File(base, "Incoming").apply { mkdirs() }
+                )
+                Toast.makeText(activity, "Avviato nel motore eMule: link ed2k", Toast.LENGTH_LONG).show()
+            }
+            url.startsWith("magnet:", ignoreCase = true) -> {
+                activity.torrentEngine.startStream(url)
+                Toast.makeText(activity, "Avviato nel motore BitTorrent: link magnet", Toast.LENGTH_LONG).show()
+            }
+            else -> {
+                val normalized = if (url.startsWith("www.", ignoreCase = true)) "http://$url" else url
+                try {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized)))
+                } catch (_: Exception) {
+                    Toast.makeText(activity, "Nessuna app puo' aprire questo link", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun copyLogRowToClipboard(context: android.content.Context, text: String) {
+        try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("IRC", text))
+            Toast.makeText(context, "Riga copiata negli appunti", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+        }
     }
 
     fun startIrcAutomatedDownloadInBackground(activity: MainActivity, server: String, channel: String, bot: String, pack: Int) {
