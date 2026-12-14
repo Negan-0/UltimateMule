@@ -34,6 +34,9 @@ import javax.net.ssl.X509TrustManager
  * e' registrato nel log con il motivo dell'eventuale fallimento.
  * FIX IRC-3 (timeout): 15 s per tentativo, e alla fine il messaggio dice QUANTE porte sono state
  * provate e perche', invece del solo "failed Port (0)".
+ * FIX IRC-4 (topic): gestione di RPL_TOPIC (332) e del TOPIC live: il topic dei canali XDCC
+ * contiene quasi sempre l'URL del loro sito (banner + attesa 30 s) o addirittura link ed2k
+ * pronti: ora viene mostrato in console, dove la UI lo rende cliccabile.
  */
 class IrcXdccEngine(
     val server: String,
@@ -430,6 +433,19 @@ class IrcXdccEngine(
             "323" -> {
                 events.tryEmit(Event.ChannelListEnd(listedChannelCount))
                 emitLog("Fine /list: trovati $listedChannelCount canali.")
+            }
+            "332" -> {
+                // FIX IRC-4: RPL_TOPIC, inviato dal server quando ENTRIAMO in un canale
+                // (non durante la /list, che usa 322: niente alluvione di topic).
+                val topicChannel = msg.params.getOrNull(1) ?: return
+                val topicText = msg.trailing.orEmpty()
+                if (topicText.isNotBlank()) emitLog("Topic $topicChannel: $topicText")
+            }
+            "TOPIC" -> {
+                // FIX IRC-4: cambio topic a runtime mentre siamo dentro il canale.
+                val topicChannel = msg.params.firstOrNull() ?: return
+                val topicText = msg.trailing.orEmpty()
+                if (topicText.isNotBlank()) emitLog("Topic $topicChannel: $topicText")
             }
             "433", "432" -> { // Nickname in uso o non valido
                 activeNick = "Mule" + (10000..99999).random()
