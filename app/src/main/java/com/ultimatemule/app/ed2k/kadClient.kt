@@ -507,6 +507,12 @@ class KadClient(
         private const val LOOKUP_TTL_MS = 20_000L
         private const val LOOKUP_NEXT_HOP = 3
 
+        /**
+         * FIX KAD-START (emulebb, ed2k_sources.rs): rilanci della 0x34 quando la
+         * risposta e' ancora vuota (emulebb: retry 500ms, quiet 750ms, cap 64).
+         */
+        private const val KAD_SOURCE_RESENDS = 3
+
         private const val TAG_FILENAME = 0x01
         private const val TAG_FILESIZE = 0x02
         private const val TAG_SOURCES = 0x15
@@ -770,6 +776,13 @@ class KadClient(
      * Ricerca delle fonti di un file (hash MD4 a 16 byte).
      * FIX: la 0x34 richiede anche la dimensione del file (eMule la legge SEMPRE,
      * quindi un pacchetto senza quel campo veniva scartato in silenzio).
+     *
+     * FIX KAD-START (emulebb, ed2k_sources.rs::collect_kad_ed2k_sources): la 0x34
+     * viene RILANCIATA mentre si aspetta (retry 500ms, quiet 750ms): una fonte
+     * pubblicata su KAD col delay NON compare nella prima risposta, e senza
+     * rilanci la prima ondata vuota veniva letta come "file senza fonti" per
+     * poi dormire 90 secondi. Qui: fino a 3 rilanci mentre la risposta e'
+     * ancora vuota, poi si torna al chiamante.
      */
     suspend fun searchSources(fileHash: ByteArray, fileSize: Long, timeoutMs: Long = 8_000): List<KadSourceHit> {
         if (fileHash.size != 16) return emptyList()
@@ -791,7 +804,17 @@ class KadClient(
                 send(request, node)
             }
 
-            waitForAnswers(collector, nodes.size, timeoutMs, mapKey)
+            // FIX KAD-START: ondate interne. waitForAnswers esce gia' in anticipo
+            // quando tutti hanno risposto e non arriva nulla per 2s: quel caso
+            // qui si traduce in un nuovo invio della 0x34 (non in "file senza fonti").
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var resends = 0
+            while (System.currentTimeMillis() < deadline) {
+                waitForAnswers(collector, nodes.size, 2_000L, mapKey)
+                if (collector.sources.isNotEmpty()) break
+                if (++resends >= KAD_SOURCE_RESENDS) break
+                for (node in nodes) send(request, node)
+            }
             return collector.sources.values.toList()
         } finally {
             collectors.remove(mapKey)
@@ -1311,8 +1334,8 @@ class KadClient(
             val hello = buildHello(OP_HELLO_REQ)
             fresh.take(5).forEach { sendTracked(hello, it) }
         }
-
-        // La ricerca non finisce qui: si prosegue verso i nodi piu' vicini al target.
+        
+        // La ricerca non finisce qui: si prosegue la verso i nodi piu' vicini al target.
         continueLookup(target, routing)
     }
 
