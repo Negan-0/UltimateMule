@@ -67,7 +67,11 @@ class GlobalSearchEngine(private val configDir: File) {
             "https://ilcorsaronero.link/search?q={query}\n" +
             "https://knaben.eu/search/?q={query}\n" +
             "https://bitsearch.to/search?q={query}\n" +
-            "https://therarbg.to/get-posts/keywords:{query}/"
+            "https://therarbg.to/get-posts/keywords:{query}" +
+            "https://www.1337xx.to/search/{query}+/1/" +
+            "https://kikass.to/usearch/{query}/"
+        
+            
     }
 
     private val httpClient = OkHttpClient.Builder()
