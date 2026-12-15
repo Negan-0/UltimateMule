@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.widget.ScrollView
 import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
@@ -61,6 +62,12 @@ object IrcScreenBuilder {
     /** FIX IRC-6: ultima lista utenti del canale corrente (evento NAMES dell'engine). */
     private var currentChannelUsers: List<String> = emptyList()
 
+    /**
+     * FIX IRC-8 (revisione mIRC): non letti per nick delle query private.
+     * Chiave = nick, valore = messaggi non ancora aperti nel dialog /query.
+     */
+    private val unreadPrivateMessages = linkedMapOf<String, Int>()
+
     fun build(activity: MainActivity): LinearLayout {
         hostActivity = activity
         return LinearLayout(activity).apply {
@@ -110,20 +117,12 @@ object IrcScreenBuilder {
             }
 
             connRow.addView(btnIrcConnectToggle)
-            // FIX IRC-6: al posto di SCANSIONA (/list) c'e' /QUERY: apre la lista
-            // utenti+bot del canale; toccando un nick si apre la chat privata dove
-            // incollare il link della pubblicita' (rito banner+30s dei canali XDCC).
-            connRow.addView(UiComponents.compactRowButton(activity, "/QUERY", "#2563EB", 1.1f) {
-                val engine = activity.ircEngine
-                if (engine == null) {
-                    Toast.makeText(activity, "Premi prima CONNETTI", Toast.LENGTH_SHORT).show()
-                } else if (engine.currentChannel.isNullOrBlank()) {
-                    Toast.makeText(activity, "Entra prima in un canale (/join #canale)", Toast.LENGTH_SHORT).show()
-                } else {
-                    val cached = engine.requestChannelUsers()
-                    if (cached.isNotEmpty()) currentChannelUsers = cached
-                    showChannelUsersDialog(activity, engine.currentChannel!!)
-                }
+            // FIX IRC-7 (revisione mIRC): il bottone blu /QUERY in alto diventa
+            // COMANDI: apre il riferimento completo dei comandi mIRC; toccandone
+            // uno il comando viene INIETTATO nella chat input, pronto da INVIA
+            // (parametri = < > da completare, es. /join <#canale>).
+            connRow.addView(UiComponents.compactRowButton(activity, "COMANDI", "#2563EB", 1.1f) {
+                showMircCommandsDialog(activity)
             })
             connRow.addView(UiComponents.compactRowButton(activity, "CANALI", "#0284C7", 0.9f) {
                 showScannedChannelsDialog(activity)
@@ -304,8 +303,18 @@ object IrcScreenBuilder {
                         currentChannelUsers = event.users
                         appendLog("[${event.channel}] ${event.users.size} utenti/bot in canale")
                     }
-                    is IrcXdccEngine.Event.PrivateMessage ->
+                    is IrcXdccEngine.Event.PrivateMessage -> {
+                        // FIX IRC-8 (revisione mIRC): messaggio privato in arrivo:
+                        // 1) conta come NON LETTO per il mittente (badge nel dialog
+                        //    /query: punto se 1 messaggio, contatore se piu' di uno);
+                        // 2) notifica Android (chi ti contatta lo vedi subito);
+                        // 3) resta anche in console, come prima.
+                        unreadPrivateMessages[event.from] = (unreadPrivateMessages[event.from] ?: 0) + 1
+                        com.ultimatemule.app.ed2k.DownloadNotifier.onPrivateMessage(
+                            event.from, event.text
+                        )
                         appendLog("[privato] <${event.from}> ${event.text}")
+                    }
                     is IrcXdccEngine.Event.ChannelListStart -> {
                         scannedChannels.clear()
                         appendLog("Scansione /list avviata...")
@@ -374,15 +383,27 @@ object IrcScreenBuilder {
             }.thenBy { it.lowercase() }
         )
 
-        val labels = sorted.map { nick ->
+        // FIX IRC-8: chi ha messaggi privati non letti va ancora piu' in alto:
+        // e' chi ti ha appena scritto in query.
+        val sortedWithUnread = sorted.sortedByDescending { (unreadPrivateMessages[it] ?: 0) > 0 }
+
+        val labels = sortedWithUnread.map { nick ->
             val isBot = nick.lowercase().let { it.contains("list") || it.contains("xdcc") || it.contains("bot") }
-            (if (isBot) "[BOT] " else "") + nick
+            // FIX IRC-8: punto se 1 messaggio non letto, contatore se piu' di uno,
+            // sempre accanto al nome di chi ti ha scritto in privato.
+            val unread = unreadPrivateMessages[nick] ?: 0
+            val badge = when {
+                unread == 1 -> "  \u25CF"
+                unread > 1 -> "  [$unread]"
+                else -> ""
+            }
+            (if (isBot) "[BOT] " else "") + nick + badge
         }.toTypedArray()
 
         AlertDialog.Builder(activity)
-            .setTitle("Utenti in $channel (${sorted.size}) — tocca per la query privata")
+            .setTitle("Utenti in $channel (${sortedWithUnread.size}) — tocca per la query privata")
             .setItems(labels) { _, which ->
-                openPrivateQueryDialog(activity, sorted[which])
+                openPrivateQueryDialog(activity, sortedWithUnread[which])
             }
             .setNeutralButton("AGGIORNA") { _, _ ->
                 engine.requestChannelUsers()
@@ -391,7 +412,74 @@ object IrcScreenBuilder {
             .show()
     }
 
-    /** FIX IRC-6: finestra di query privata con il nick scelto (incolla qui il link del banner). */
+    /**
+     * FIX IRC-7 (revisione mIRC): finestra con l'elenco dei comandi mIRC.
+     * Toccando un comando viene INIETTATO nella chat input (ircCommandInput),
+     * pronto da completare con i parametri < > e INVIA. I comandi rapidi restano
+     * comunque nella riga dedicata (/list, !list, /query, /part).
+     */
+    private fun showMircCommandsDialog(activity: MainActivity) {
+        // Comandi mIRC (riferimento mirc.com/help, mirc_commands). Per ogni voce:
+        // nome, template da iniettare e descrizione breve in italiano.
+        // I piu' usati in un client XDCC sono in cima.
+        val commands = listOf(
+            listOf("/join <#canale>", "/join ", "Entra in un canale"),
+            listOf("/part [<#canale>]", "/part ", "Esci dal canale (senza argomento: quello attivo)"),
+            listOf("/list [<filtro>]", "/list ", "Elenco canali del server (SCANSIONA)"),
+            listOf("/query <nick>", "/query ", "Apre la chat privata 1-a-1 con un nick"),
+            listOf("/msg <nick> <testo>", "/msg ", "Manda un messaggio privato senza aprire la query"),
+            listOf("/me <azione>", "/me ", "Azione in canale (come /me saluta)"),
+            listOf("/nick <nuovonick>", "/nick ", "Cambia il tuo nick"),
+            listOf("/whois <nick>", "/whois ", "Info su un utente (IP protetto dall' cloak +ix)"),
+            listOf("/names [<#canale>]", "/names ", "Elenco utenti in canale (NAMES)"),
+            listOf("/away [<motivo>]", "/away ", "Segna assente (senza motivo: ritorna attivo)"),
+            listOf("/quit [<motivo>]", "/quit ", "Disconnette dal server"),
+            listOf("/topic [<#canale>]", "/topic ", "Legge o imposta il topic del canale"),
+            listOf("/mode <target> <modi>", "/mode ", "Cambia i modi di canale/utente"),
+            listOf("/invite <nick> <#canale>", "/invite ", "Invita un utente in canale"),
+            listOf("/kick <#canale> <nick>", "/kick ", "Espelli un utente (solo op)"),
+            listOf("/ban <#canale> <mask>", "/ban ", "Banna una mask dal canale (solo op)"),
+            listOf("/ignore <nick>", "/ignore ", "Ignora un utente (niente piu' messaggi)"),
+            listOf("/unignore <nick>", "/unignore ", "Rimuove dall'ignora"),
+            listOf("/notice <nick> <testo>", "/notice ", "Notice privata a un nick"),
+            listOf("/ctcp <nick> <cmd>", "/ctcp ", "Client-to-client: PING, VERSION, FINGER"),
+            listOf("/ping <nick>", "/ping ", "Misura il lag verso un utente"),
+            listOf("/dcc <chat|send> <nick>", "/dcc ", "Chat o invio file diretto (DCC)"),
+            listOf("/clear", "/clear", "Svuota la console della chat"),
+            listOf("/close", "/close", "Chiude la query privata aperta"),
+            listOf("/who <#canale>", "/who ", "Elenco dettagliato degli utenti in canale"),
+            listOf("/omsg <testo>", "/omsg ", "Messaggio a tutti gli op del canale"),
+            listOf("/onotice <testo>", "/onotice ", "Notice a tutti gli op"),
+            listOf("/describe <nick> <azione>", "/describe ", "Azione in query privata (come /me)"),
+            listOf("/amsg <testo>", "/amsg ", "Messaggio a tutti i canali in cui sei"),
+            listOf("/ame <azione>", "/ame ", "Azione in tutti i canali"),
+            listOf("/disconnect", "/disconnect", "Disconnette dal server IRC"),
+            listOf("/dns <nick|host>", "/dns ", "Risolvi DNS di nick o host"),
+            listOf("/echo <testo>", "/echo ", "Stampa in locale, non invia nulla"),
+            listOf("/url <indirizzo>", "/url ", "Apre un URL nel browser"),
+            listOf("/beep", "/beep", "Emette un suono di sistema"),
+            listOf("/timestamp [on|off]", "/timestamp ", "Data/ora su ogni riga"),
+            listOf("/help <comando>", "/help ", "Aiuto su un comando")
+        )
+
+        val labels = commands.map { "${it[0]}  \u2014  ${it[2]}" }.toTypedArray()
+
+        AlertDialog.Builder(activity)
+            .setTitle("Comandi mIRC (${commands.size}) \u2014 tocca per inserirlo nella chat")
+            .setItems(labels) { _, which ->
+                val template = commands[which][1]
+                // Il comando scelto viene iniettato nella chat input...
+                ircCommandInput.setText(template)
+                ircCommandInput.setSelection(ircCommandInput.text.length)
+                ircCommandInput.requestFocus()
+                Toast.makeText(activity, "Comando inserito: completa i parametri e INVIA", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Chiudi", null)
+            .show()
+    }
+
+    /**
+     * FIX IRC-6: finestra di query privata con il nick scelto (incolla qui il link del banner). */
     private fun openPrivateQueryDialog(activity: MainActivity, nick: String) {
         val engine = activity.ircEngine
         if (engine == null) {
@@ -399,6 +487,8 @@ object IrcScreenBuilder {
             return
         }
         engine.executeMircCommand("/query $nick")
+        // FIX IRC-8: aprire la query privata del nick azzera i suoi non letti.
+        unreadPrivateMessages.remove(nick)
 
         val input = UiComponents.styledEditText(activity, "").apply {
             hint = "Scrivi o incolla qui il testo per $nick (es. il link della pubblicita')"
