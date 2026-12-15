@@ -58,6 +58,8 @@ object IrcScreenBuilder {
     private const val MAX_LOG_ROWS = 16
     private val scannedChannels = mutableListOf<IrcXdccEngine.IrcChannelInfo>()
     private val discoveredChannelPacks = linkedMapOf<String, IrcXdccEngine.ChannelPackItem>()
+    /** FIX IRC-6: ultima lista utenti del canale corrente (evento NAMES dell'engine). */
+    private var currentChannelUsers: List<String> = emptyList()
 
     fun build(activity: MainActivity): LinearLayout {
         hostActivity = activity
@@ -108,12 +110,19 @@ object IrcScreenBuilder {
             }
 
             connRow.addView(btnIrcConnectToggle)
-            connRow.addView(UiComponents.compactRowButton(activity, "SCANSIONA (/LIST)", "#2563EB", 1.1f) {
-                if (activity.ircEngine == null) {
+            // FIX IRC-6: al posto di SCANSIONA (/list) c'e' /QUERY: apre la lista
+            // utenti+bot del canale; toccando un nick si apre la chat privata dove
+            // incollare il link della pubblicita' (rito banner+30s dei canali XDCC).
+            connRow.addView(UiComponents.compactRowButton(activity, "/QUERY", "#2563EB", 1.1f) {
+                val engine = activity.ircEngine
+                if (engine == null) {
                     Toast.makeText(activity, "Premi prima CONNETTI", Toast.LENGTH_SHORT).show()
+                } else if (engine.currentChannel.isNullOrBlank()) {
+                    Toast.makeText(activity, "Entra prima in un canale (/join #canale)", Toast.LENGTH_SHORT).show()
                 } else {
-                    scannedChannels.clear()
-                    activity.ircEngine?.requestChannelList()
+                    val cached = engine.requestChannelUsers()
+                    if (cached.isNotEmpty()) currentChannelUsers = cached
+                    showChannelUsersDialog(activity, engine.currentChannel!!)
                 }
             })
             connRow.addView(UiComponents.compactRowButton(activity, "CANALI", "#0284C7", 0.9f) {
@@ -183,8 +192,16 @@ object IrcScreenBuilder {
             quickCmdsRow.addView(UiComponents.compactRowButton(activity, "!list", "#374151", 1f) {
                 activity.ircEngine?.executeMircCommand("!list")
             })
-            quickCmdsRow.addView(UiComponents.compactRowButton(activity, "/names", "#374151", 1f) {
-                activity.ircEngine?.executeMircCommand("/names")
+            quickCmdsRow.addView(UiComponents.compactRowButton(activity, "/query", "#374151", 1f) {
+                val engine = activity.ircEngine ?: return@compactRowButton
+                val ch = engine.currentChannel
+                if (ch.isNullOrBlank()) {
+                    Toast.makeText(activity, "Entra prima in un canale", Toast.LENGTH_SHORT).show()
+                } else {
+                    val cached = engine.requestChannelUsers()
+                    if (cached.isNotEmpty()) currentChannelUsers = cached
+                    showChannelUsersDialog(activity, ch)
+                }
             })
             quickCmdsRow.addView(UiComponents.compactRowButton(activity, "/part", "#374151", 1f) {
                 activity.ircEngine?.executeMircCommand("/part")
@@ -282,6 +299,13 @@ object IrcScreenBuilder {
                     }
                     is IrcXdccEngine.Event.ChannelMessage ->
                         appendLog("[${event.target}] <${event.from}> ${event.text}")
+                    is IrcXdccEngine.Event.ChannelUsers -> {
+                        // FIX IRC-6: lista utenti arrivata dal server (NAMES).
+                        currentChannelUsers = event.users
+                        appendLog("[${event.channel}] ${event.users.size} utenti/bot in canale")
+                    }
+                    is IrcXdccEngine.Event.PrivateMessage ->
+                        appendLog("[privato] <${event.from}> ${event.text}")
                     is IrcXdccEngine.Event.ChannelListStart -> {
                         scannedChannels.clear()
                         appendLog("Scansione /list avviata...")
@@ -322,6 +346,81 @@ object IrcScreenBuilder {
             }
         }
         engine.connect()
+    }
+
+    /**
+     * FIX IRC-6: finestra con TUTTI gli utenti e i bot del canale (come la lista
+     * di mIRC): toccando un nick si apre la chat privata (query) dove si incolla
+     * il link della pubblicita' per il rito banner+30s dei canali XDCC.
+     */
+    private fun showChannelUsersDialog(activity: MainActivity, channel: String) {
+        val engine = activity.ircEngine
+        if (engine == null) {
+            Toast.makeText(activity, "Non connesso", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (currentChannelUsers.isEmpty()) {
+            Toast.makeText(activity, "Lista utenti in arrivo: riprova tra 2 secondi (NAMES)", Toast.LENGTH_SHORT).show()
+            engine.requestChannelUsers()
+            return
+        }
+
+        // I nick che contengono "list"/"xdcc" (i bot) vanno in cima: sono quelli
+        // a cui si incolla il link del banner o si chiede la lista.
+        val sorted = currentChannelUsers.sortedWith(
+            compareByDescending<String> { nick ->
+                val l = nick.lowercase()
+                l.contains("list") || l.contains("xdcc") || l.contains("bot")
+            }.thenBy { it.lowercase() }
+        )
+
+        val labels = sorted.map { nick ->
+            val isBot = nick.lowercase().let { it.contains("list") || it.contains("xdcc") || it.contains("bot") }
+            (if (isBot) "[BOT] " else "") + nick
+        }.toTypedArray()
+
+        AlertDialog.Builder(activity)
+            .setTitle("Utenti in $channel (${sorted.size}) — tocca per la query privata")
+            .setItems(labels) { _, which ->
+                openPrivateQueryDialog(activity, sorted[which])
+            }
+            .setNeutralButton("AGGIORNA") { _, _ ->
+                engine.requestChannelUsers()
+            }
+            .setNegativeButton("Chiudi", null)
+            .show()
+    }
+
+    /** FIX IRC-6: finestra di query privata con il nick scelto (incolla qui il link del banner). */
+    private fun openPrivateQueryDialog(activity: MainActivity, nick: String) {
+        val engine = activity.ircEngine
+        if (engine == null) {
+            Toast.makeText(activity, "Non connesso", Toast.LENGTH_SHORT).show()
+            return
+        }
+        engine.executeMircCommand("/query $nick")
+
+        val input = UiComponents.styledEditText(activity, "").apply {
+            hint = "Scrivi o incolla qui il testo per $nick (es. il link della pubblicita')"
+            minLines = 2
+        }
+
+        AlertDialog.Builder(activity)
+            .setTitle("Query privata: $nick")
+            .setMessage("Tutto cio' che scrivi qui va' in privato a $nick (come mIRC).\nPer il rito del canale: apri il link del banner nel browser, copia il link della pubblicita' e incollalo qui.")
+            .setView(input)
+            .setPositiveButton("INVIA") { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isNotEmpty()) {
+                    engine.sendMessage(nick, text)
+                    appendLog("-> [$nick] $text")
+                }
+            }
+            .setNeutralButton("CHIUDI QUERY") { _, _ ->
+                engine.executeMircCommand("/close")
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
     }
 
     private fun showScannedChannelsDialog(activity: MainActivity) {
