@@ -1,12 +1,9 @@
 package com.ultimatemule.app.ui
 
-import android.graphics.Color
-import android.graphics.Typeface
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import com.ultimatemule.app.MainActivity
 import com.ultimatemule.app.ed2k.Ed2kKadManager
 import com.ultimatemule.app.ed2k.Ed2kTransfer
@@ -39,7 +36,7 @@ object FilesVlcScreenBuilder {
             // --- BOX 1: MOTORE EMULE ---
             activeEd2kBoxInFiles = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#1D283A"))
+                setBackgroundColor(android.graphics.Color.parseColor("#1D283A"))
                 setPadding(20, 16, 20, 16)
                 val lp = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -49,11 +46,11 @@ object FilesVlcScreenBuilder {
                 layoutParams = lp
             }
 
-            activeEd2kBoxInFiles?.addView(TextView(activity).apply {
+            activeEd2kBoxInFiles?.addView(android.widget.TextView(activity).apply {
                 text = "MOTORE EMULE (eD2K / KAD)"
                 textSize = 12f
-                setTextColor(Color.parseColor("#4ADE80"))
-                setTypeface(null, Typeface.BOLD)
+                setTextColor(android.graphics.Color.parseColor("#4ADE80"))
+                setTypeface(null, android.graphics.Typeface.BOLD)
             })
 
             activeEd2kTitleInFiles = UiComponents.infoLabel(activity, "Nessun trasferimento eMule attivo.")
@@ -66,6 +63,15 @@ object FilesVlcScreenBuilder {
             }
             ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "PAUSA TUTTI (.PART OK)", "#374151", 1f) {
                 Ed2kKadManager.pauseAllDownloads()
+                refreshFiles(activity)
+            })
+            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "RIPRENDI TUTTI", "#16A34A", 1f) {
+                val base = File(UiComponents.getBaseMulePath(activity))
+                val tempDir = File(base, "Temp").apply { mkdirs() }
+                val incomingDir = File(base, "Incoming").apply { mkdirs() }
+                Ed2kKadManager.transfers.value
+                    .filter { it.paused && !it.completed }
+                    .forEach { Ed2kKadManager.resumeTransfer(it.md4Hash, tempDir, incomingDir) }
                 refreshFiles(activity)
             })
             ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA TUTTI", "#991B1B", 1f) {
@@ -83,7 +89,7 @@ object FilesVlcScreenBuilder {
             // --- BOX 2: MOTORE BITTORRENT ---
             activeDownloadBoxInFiles = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#182232"))
+                setBackgroundColor(android.graphics.Color.parseColor("#182232"))
                 setPadding(20, 16, 20, 16)
                 val lp = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -93,11 +99,11 @@ object FilesVlcScreenBuilder {
                 layoutParams = lp
             }
 
-            activeDownloadBoxInFiles?.addView(TextView(activity).apply {
+            activeDownloadBoxInFiles?.addView(android.widget.TextView(activity).apply {
                 text = "MOTORE BITTORRENT (DHT / MAGNET)"
                 textSize = 12f
-                setTextColor(Color.parseColor("#38BDF8"))
-                setTypeface(null, Typeface.BOLD)
+                setTextColor(android.graphics.Color.parseColor("#38BDF8"))
+                setTypeface(null, android.graphics.Typeface.BOLD)
             })
 
             activeDownloadTitleInFiles = UiComponents.infoLabel(activity, "Nessun download BitTorrent attivo.")
@@ -147,16 +153,16 @@ object FilesVlcScreenBuilder {
                     tempDir = tempDir,
                     incomingDir = incomingDir
                 )
-                Toast.makeText(activity, "Avviato nel motore eMule (eD2K/KAD): ${res.title}", Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(activity, "Avviato nel motore eMule (eD2K/KAD): ${res.title}", android.widget.Toast.LENGTH_LONG).show()
             }
             GlobalSearchEngine.NetworkType.TORRENT -> {
                 activeDownloadBoxInFiles?.visibility = View.VISIBLE
                 activity.torrentEngine.startStream(res.actionPayload)
-                Toast.makeText(activity, "Avviato nel motore BitTorrent: ${res.title}", Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(activity, "Avviato nel motore BitTorrent: ${res.title}", android.widget.Toast.LENGTH_LONG).show()
             }
             GlobalSearchEngine.NetworkType.IRC_XDCC -> {
                 IrcScreenBuilder.startIrcAutomatedDownloadInBackground(activity, res.ircServer, res.ircChannel, res.ircBot, res.ircPack)
-                Toast.makeText(activity, "Avviato nel motore mIRC XDCC: Pacchetto #${res.ircPack} da ${res.ircBot}", Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(activity, "Avviato nel motore mIRC XDCC: Pacchetto #${res.ircPack} da ${res.ircBot}", android.widget.Toast.LENGTH_LONG).show()
             }
             else -> {}
         }
@@ -202,7 +208,7 @@ object FilesVlcScreenBuilder {
         }
 
         val signature = pendingTransfers.joinToString("|") {
-            "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.error}:${it.statusText}:${it.speedKbps}"
+            "${it.md4Hash}:${it.progressPercent}:${it.completed}:${it.paused}:${it.error}:${it.statusText}:${it.speedKbps}"
         }
         if (signature == lastEd2kSignature) return
         lastEd2kSignature = signature
@@ -243,6 +249,24 @@ object FilesVlcScreenBuilder {
             if (partFile.exists() && partFile.length() > 0L) {
                 buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
                     UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, partFile)
+                })
+            }
+
+            // FIX EMULE-2: pulsante per-file: "PAUSA" appena parte; dopo il tap diventa
+            // "RIPRENDI" e la ripresa parte dai blocchi gia' completati (FIX EMULE-1).
+            if (transfer.paused) {
+                buttons.addView(UiComponents.compactRowButton(activity, "RIPRENDI", "#16A34A", 1f) {
+                    val base = File(UiComponents.getBaseMulePath(activity))
+                    Ed2kKadManager.resumeTransfer(
+                        transfer.md4Hash,
+                        File(base, "Temp").apply { mkdirs() },
+                        File(base, "Incoming").apply { mkdirs() }
+                    )
+                })
+            } else if (!transfer.completed && transfer.error == null) {
+                buttons.addView(UiComponents.compactRowButton(activity, "PAUSA", "#374151", 1f) {
+                    Ed2kKadManager.pauseTransfer(transfer.md4Hash)
+                    refreshFiles(activity)
                 })
             }
 
