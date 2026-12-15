@@ -249,22 +249,6 @@ class Ed2kKadManager(private val configDir: File) {
             }
         }
 
-        /**
-         * FIX EMULE-2 + EMULE-1: riprende UN solo trasferimento: riparte il ciclo
-         * fonti+download e i blocchi gia' completati (dal .ctrl) NON si riscaricano.
-         */
-        fun resumeTransfer(md4Hash: String, tempDir: File, incomingDir: File) {
-            val hash = md4Hash.uppercase()
-            val t = transferOf(hash) ?: return
-            if (t.completed) return
-            update(hash) { it.copy(paused = false, error = null, statusText = "Ripresa dal .part: ricerca fonti...") }
-            startEd2kDownload(
-                ed2kLink = "ed2k://|file|${t.fileName}|${t.fileSize}|${hash}|/",
-                tempDir = tempDir,
-                incomingDir = incomingDir
-            )
-        }
-
         /** Ferma i job attivi senza toccare l'elenco: i .part restano su disco. */
         fun pauseAllDownloads() {
             transferJobs.values.forEach { it.cancel() }
@@ -439,11 +423,11 @@ class Ed2kKadManager(private val configDir: File) {
             }
 
             val buffer = ByteArray(2048)
-			val deadline = System.currentTimeMillis() + PROBE_COLLECT_MS
+            val deadline = System.currentTimeMillis() + PROBE_COLLECT_MS
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val datagram = DatagramPacket(buffer, buffer.size)
-                    socket.receive(datagram)
+					socket.receive(datagram)
                     val parsed = unpackUdp(datagram.data, datagram.length) ?: continue
                     val opcode = parsed.first
                     val payload = parsed.second
@@ -720,6 +704,26 @@ class Ed2kKadManager(private val configDir: File) {
     }
 
     /**
+     * FIX EMULE-2 + EMULE-1: riprende UN solo trasferimento: riparte il ciclo
+     * fonti+download e i blocchi gia' completati (dal .ctrl) NON si riscaricano.
+     *
+     * Metodo di ISTANZA (accanto a startEd2kDownload): qui dentro si chiama
+     * startEd2kDownload, che vive a livello istanza e NON e' visibile dal
+     * companion object. La UI la invoca su activity.ed2kManager.
+     */
+    fun resumeTransfer(md4Hash: String, tempDir: File, incomingDir: File) {
+        val hash = md4Hash.uppercase()
+        val t = transferOf(hash) ?: return
+        if (t.completed) return
+        update(hash) { it.copy(paused = false, error = null, statusText = "Ripresa dal .part: ricerca fonti...") }
+        startEd2kDownload(
+            ed2kLink = "ed2k://|file|${t.fileName}|${t.fileSize}|${hash}|/",
+            tempDir = tempDir,
+            incomingDir = incomingDir
+        )
+    }
+
+    /**
      * Avvia il download di un link ed2k, cercando le fonti su server e KAD.
      * Ogni file ha il suo job: avviarne un secondo non tocca il primo.
      */
@@ -844,7 +848,7 @@ class Ed2kKadManager(private val configDir: File) {
                     if (parts.size != 4) return@filter false
                     val a = parts[0].toIntOrNull() ?: return@filter false
                     val b = parts[1].toIntOrNull() ?: return@filter false
-                    when {
+					when {
                         a == 0 || a >= 224 -> false
                         a == 10 -> false
                         a == 127 -> false
@@ -881,7 +885,7 @@ class Ed2kKadManager(private val configDir: File) {
                                     peerPort = peer.port,
                                     fileHash = hexToBytes(md4Hash),
                                     fileSize = fileSize,
-									partFile = partFile,
+                                    partFile = partFile,
                                     clientHash = clientHash,
                                     // FIX KAD-15: la porta TCP dichiarata ai peer e'
                                     // quella configurata nelle impostazioni.
@@ -1244,7 +1248,7 @@ class Ed2kKadManager(private val configDir: File) {
                         Ed2kRawFileHit(
                             fileName = name,
                             fileSize = finalSize,
-                            md4HashHex = hashHex,
+							md4HashHex = hashHex,
                             sources = sources.coerceAtLeast(1),
                             completeSources = completeSources.coerceIn(1, sources.coerceAtLeast(1))
                         )
