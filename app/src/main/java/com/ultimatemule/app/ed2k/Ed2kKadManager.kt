@@ -155,6 +155,14 @@ class Ed2kKadManager(private val configDir: File) {
         }
         private const val MAX_SERVERS_TO_QUERY = 40
         private const val MAX_PEERS_PER_FILE = 20
+
+        /**
+         * FIX KAD-START: ondate di ricerca fonti per ciclo e cap fonti per file.
+         * Valori portati dallo studio di emulebb-rust (ed2k_sources.rs):
+         * retry 500ms / quiet 750ms / cap 64 fonti (ED2K_DOWNLOAD_KAD_SOURCE_*).
+         */
+        private const val SOURCE_SEARCH_WAVES = 3
+        private const val KAD_SOURCE_CAP = 64
         private const val SEARCH_COLLECT_MS = 6_000L
         private const val PROBE_COLLECT_MS = 3_000L
 
@@ -409,7 +417,7 @@ class Ed2kKadManager(private val configDir: File) {
 
             for (server in candidates.take(MAX_SERVERS_TO_QUERY)) {
                 val challenge = random.nextInt()
-                val packet = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN).apply {
+				val packet = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN).apply {
                     put(0xE3.toByte())
                     put(0x96.toByte())
                     putInt(challenge)
@@ -427,7 +435,7 @@ class Ed2kKadManager(private val configDir: File) {
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val datagram = DatagramPacket(buffer, buffer.size)
-					socket.receive(datagram)
+                    socket.receive(datagram)
                     val parsed = unpackUdp(datagram.data, datagram.length) ?: continue
                     val opcode = parsed.first
                     val payload = parsed.second
@@ -804,7 +812,7 @@ class Ed2kKadManager(private val configDir: File) {
     private suspend fun runTransfer(
         md4Hash: String,
         fileSize: Long,
-        partFile: File,
+		partFile: File,
         finalFile: File
     ) {
         val selfJob = currentCoroutineContext()[Job]
@@ -832,23 +840,57 @@ class Ed2kKadManager(private val configDir: File) {
 
             // FIX "mai scarica": ciclo persistente. Finché il job è vivo e il file
             // non è completo, si ricercano le fonti e si riprova, senza limite di tentativi.
+            //
+            // FIX KAD-START (studio emulebb-rust, ed2k_sources.rs::collect_kad_ed2k_sources):
+            // un download KAD-only non parte mai se la ricerca fonti e' "one-shot". Tre difetti
+            // rispetto al comportamento eMule/emulebb, ora corretti:
+            //  1) ONE-SHOT: emulebb rilancia la 0x34 ogni 500ms (retry delay) finche' la
+            //     risposta non sta ferma per 750ms (quiet delay), cap 64 fonti. Noi facevamo
+            //     UNA richiesta e poi 90s di sonno: su KAD la fonte si pubblica col delay,
+            //     quindi la prima ondata spesso torna vuota. Ora: ondate ripetute.
+            //  2) FONTI NON STICKY: ogni ciclo ripartiva da zero. eMule ricorda le fonti
+            //     conosciute (CSourceManager): ora restano in knownSources tra i cicli.
+            //  3) ZERO AMMISSIONI LIVE: emulebb ammette fonti NUOVE mentre i peer sono
+            //     gia' connessi (scheduler 5s). Noi aspettavamo la fine della coorte: se un
+            //     peer si fermava per 5 minuti in coda, nessun altro entrava. Ora le fonti
+            //     trovate in un ciclo successivo entrano subito nel ciclo stesso.
+            val knownSources = linkedMapOf<String, Ed2kPeerSource>()   // sticky tra cicli (CSourceManager)
+            /** FIX anti-spam: timestamp dell'ultima ricerca fonti UDP ai server eD2k. */
+            var lastServerSourceQueryAt = 0L
+
             while (!completed && selfJob?.isActive == true) {
 
                 update(md4Hash) {
                     it.copy(statusText = "Ricerca fonti su Server eD2K + Nodi KAD...")
                 }
 
-                // FIX KAD-15: la ricerca fonti Kad ha bisogno della dimensione del
-                // file (la richiesta 0x34 la porta nel payload).
-                val rawSources = (queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash, fileSize))
-                    .distinctBy { "${it.ip}:${it.port}" }
+                // FIX KAD-START 1: ondate di ricerca (3 wave per ciclo): emulebb
+                // rilancia la 0x34 ogni 500ms con quiet-delay 750ms; qui le ondate sono
+                // piu' lunghe perche' coprono anche il giro UDP dei server eD2k.
+                // Fonti nuove si aggiungono a quelle sticky, cap 64 (come emulebb).
+                // FIX anti-spam server: la ricerca fonti UDP verso i server eD2k non
+                // si ripete a ogni ondata (eMule la fa ~ogni 10 min): al massimo una
+                // volta al minuto; KAD invece si chiede a ogni ondata, come emulebb.
+                val now = System.currentTimeMillis()
+                val serverQueryDue = now - lastServerSourceQueryAt > 60_000L
+                if (serverQueryDue) lastServerSourceQueryAt = now
+                repeat(SOURCE_SEARCH_WAVES) {
+                    val fresh =
+                        if (serverQueryDue && it == 0) {
+                            queryEd2kSourcesUdp(md4Hash, fileSize) + searchKadSources(md4Hash, fileSize)
+                        } else {
+                            searchKadSources(md4Hash, fileSize)
+                        }
+                    fresh.forEach { knownSources["${it.ip}:${it.port}"] = it }
+                    if (knownSources.size >= KAD_SOURCE_CAP) return@repeat
+                }
 
-                val validSources = rawSources.filter { peer ->
+                val validSources = knownSources.values.toList().filter { peer ->
                     val parts = peer.ip.split(".")
                     if (parts.size != 4) return@filter false
                     val a = parts[0].toIntOrNull() ?: return@filter false
                     val b = parts[1].toIntOrNull() ?: return@filter false
-					when {
+                    when {
                         a == 0 || a >= 224 -> false
                         a == 10 -> false
                         a == 127 -> false
@@ -866,7 +908,7 @@ class Ed2kKadManager(private val configDir: File) {
                         statusText = if (totalFoundSources > 0) {
                             "$totalFoundSources fonti valide, connessione ai peer..."
                         } else {
-                            "Nessuna fonte trovata, nuova ricerca tra 90 secondi..."
+                            "Nessuna fonte trovata, nuova ricerca tra 15 secondi..."
                         }
                     )
                 }
@@ -943,8 +985,13 @@ class Ed2kKadManager(private val configDir: File) {
 
                 if (completed) break
 
-                // FIX "mai": non si abbandona mai — si riparte con una nuova ricerca fonti
-                delay(if (totalFoundSources == 0) 90_000L else 20_000L)
+                // FIX KAD-START 2 (anti-hammering): riconnettersi a un peer appena
+                // caduto ogni 20s e' hammering: i client eMule reagiscono con ban
+                // automatici. eMule riprova i peer in coda dopo ~11-12 minuti (tempo
+                // medio di consegna dello slot) e i falliti con backoff crescente.
+                //   - fonti = 0  -> 15s: la fonte potra' essersi pubblicata su KAD;
+                //   - fonti > 0  -> 5 min: finestra di coda, NON hammering.
+                delay(if (totalFoundSources == 0) 15_000L else 5 * 60_000L)
             }
 
             if (completed) {
@@ -1248,7 +1295,7 @@ class Ed2kKadManager(private val configDir: File) {
                         Ed2kRawFileHit(
                             fileName = name,
                             fileSize = finalSize,
-							md4HashHex = hashHex,
+                            md4HashHex = hashHex,
                             sources = sources.coerceAtLeast(1),
                             completeSources = completeSources.coerceIn(1, sources.coerceAtLeast(1))
                         )
