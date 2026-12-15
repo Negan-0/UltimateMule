@@ -22,6 +22,16 @@ import java.util.zip.GZIPInputStream
  * 1) ED2K_KAD -> Restituisce esclusivamente link ed2k://|file|... per il motore eMule
  * 2) TORRENT  -> Restituisce esclusivamente link magnet:? / .torrent (inclusi siti personalizzati)
  * 3) IRC_XDCC -> Restituisce esclusivamente pacchetti Bot XDCC per il motore mIRC
+ *
+ * FIX RICERCA-1 (filtro categoria): il filtro Video/Audio/Archivi ora FILTRA DAVVERO.
+ * Prima il filtro ordinava soltanto (commento "non elimina piu' i risultati"): scegliendo
+ * "Video (MKV/MP4/AVI)" i file TXT/ISO/RAR/TAR restavano in elenco, solo piu' in basso.
+ * Ora con un filtro attivo restano SOLO i file di quella categoria; con "Tutti i Formati"
+ * (default) non si filtra nulla, cosi' ricerche tipo "Mircrew" mostrano tutto quello
+ * che la rete ha, e il filtro lo restringe solo se lo chiedi.
+ * FIX RICERCA-2 (varianti): si cerca sia la frase completa ("Mircrew 2023 ita") sia la
+ * parola piu' lunga/rara ("Mircrew") da sola: la frase e' precisa ma stretta, la parola
+ * singola porta TUTTI i file di quell'autore/rete; i risultati si fondono per hash.
  */
 class GlobalSearchEngine(private val configDir: File) {
 
@@ -68,11 +78,20 @@ class GlobalSearchEngine(private val configDir: File) {
         .build()
 
     /**
-     * Utilizza esattamente ciò che l'utente ha scritto, senza alterazioni o aggiunte automatiche di lingua.
+     * FIX RICERCA-2: esattamente cio' che l'utente ha digitato, senza aggiunte di lingua,
+     * ma in DUE varianti: la frase intera (piu' specifica) e la parola piu' rara da sola
+     * (piu' risultati). Es. "Mircrew 2023 ita" -> cerca anche solo "Mircrew".
      */
     private fun buildSmartQueryVariants(rawQuery: String): List<String> {
         val clean = rawQuery.trim().replace(Regex("\\s+"), " ")
-        return listOf(clean)
+        val tokens = clean.lowercase()
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .split(' ')
+            .filter { it.isNotBlank() }
+        if (tokens.size < 2) return listOf(clean)
+        val longest = tokens.maxByOrNull { it.length } ?: return listOf(clean)
+        return linkedSetOf(clean, longest).toList()
     }
 
     suspend fun search(
@@ -116,11 +135,14 @@ class GlobalSearchEngine(private val configDir: File) {
 
         val allResults = deduplicatedMap.values.toList()
 
-        // Il filtro formato non elimina piu' i risultati: li ordina soltanto.
-        // Prima un file con estensione non riconosciuta (o classificata male da
-        // extractExtension) spariva del tutto appena esisteva un solo video,
-        // ed era una delle cause dei "pochi riscontri".
-        val filtered = allResults
+        // FIX RICERCA-1: il filtro categoria adesso FILTRA davvero (prima ordinava soltanto
+        // e i TXT/ISO/RAR restavano visibili scegliendo "Video"). Con "Tutti i Formati"
+        // (default) nessun file viene escluso: la ricerca grezza mostra tutto.
+        val filtered = if (catFilter == FileCategory.ALL) {
+            allResults
+        } else {
+            allResults.filter { it.category == catFilter }
+        }
 
         // Token basati esclusivamente su ciò che hai digitato nella barra di ricerca
         val tokens = cleanQuery.lowercase()
@@ -436,14 +458,17 @@ class GlobalSearchEngine(private val configDir: File) {
     // 3. RICERCA PURA ED2K + KAD MULTI-SERVER (SOLO VERI FILE ED2K://)
     // =========================================================================
     private suspend fun searchEd2kAndKadNativeOnly(variants: List<String>): List<SearchResult> = coroutineScope {
-    val deduplicatedEd2k = linkedMapOf<String, SearchResult>()
-    Ed2kKadManager.ensureKadStarted(configDir) { /* silenzioso in ricerca */ }
+        val deduplicatedEd2k = linkedMapOf<String, SearchResult>()
+        Ed2kKadManager.ensureKadStarted(configDir) { /* silenzioso in ricerca */ }
         val ed2kManager = Ed2kKadManager(configDir)
         val serverCount = Ed2kKadManager.activeServers.size
         val kadNodes = Ed2kKadManager.activeKadNodesCount
 
         // Server eD2K (UDP) e rete Kad vengono interrogati insieme e uniti per hash;
         // a parita' di file si tiene il risultato con piu' fonti.
+        // FIX RICERCA-2: ogni variante (frase intera + parola piu' rara) viene
+        // interrogata su TUTTI i server: "Mircrew 2023 ita" trova il file preciso,
+        // "Mircrew" trova tutto il catalogo di quell'autore; i risultati si uniscono.
         for (q in variants.take(2)) {
             val udpHits = ed2kManager.queryEd2kServersUdp(q)
             val kadHits = ed2kManager.searchKadKeyword(q)
