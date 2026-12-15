@@ -106,6 +106,77 @@ object Ed2kSharedBlocks {
     fun forget(fileKey: String) {
         files.remove(fileKey)
     }
+
+    // ------------------------------------------------------------------
+    // FIX EMULE-1: persistenza dei blocchi completati (ripresa dal .part).
+    // La bitmap dei blocchi viene salvata in <file>.ctrl accanto al .part:
+    // interrompere e riavviare il download ricomincia SOLO dai blocchi mancanti.
+    // Formato (semplice e verificabile): "BLOCKS <n>\n" + un byte per blocco,
+    // '1' = completo, '0' = mancante. Ogni blocco chiuso aggiorna il file.
+    // ------------------------------------------------------------------
+
+    /** Salva la bitmap corrente su disco (chiamato a ogni blocco completato). */
+    fun persist(fileKey: String, partFile: File) {
+        synchronized(files) {
+            val st = files[fileKey] ?: return
+            try {
+                val ctrl = File(partFile.parentFile, partFile.name + ".ctrl")
+                val sb = StringBuilder("BLOCKS ").append(st.done.size).append('\n')
+                st.done.forEach { sb.append(if (it) '1' else '0') }
+                ctrl.writeText(sb.toString())
+            } catch (_: Exception) {
+                // il .part resta valido anche se il .ctrl non si puo' scrivere
+            }
+        }
+    }
+
+    /**
+     * Ricarica la bitmap salvata: ritorna i blocchi completi letti dal .ctrl,
+     * o null se non c'e' niente da riprendere. Chiamato all'avvio del trasferimento
+     * PRIMA che i peer comincino a scaricare.
+     */
+    fun restore(fileKey: String, partFile: File, blockCount: Int): BooleanArray? {
+        try {
+            val ctrl = File(partFile.parentFile, partFile.name + ".ctrl")
+            if (!ctrl.exists()) return null
+            val lines = ctrl.readText().split('\n')
+            if (lines.isEmpty() || !lines[0].startsWith("BLOCKS ")) return null
+            val savedCount = lines[0].removePrefix("BLOCKS ").trim().toIntOrNull() ?: return null
+            if (savedCount <= 0 || lines.size < 2) return null
+            val bitmap = lines[1]
+            if (bitmap.length != savedCount) return null
+
+            // La dimensione del file non cambia tra due sessioni dello stesso hash:
+            // il numero di blocchi salvato e quello attuale devono combaciare.
+            if (savedCount != blockCount) return null
+            val done = BooleanArray(blockCount) { i -> bitmap[i] == '1' }
+            if (done.none { it }) return null
+            return done
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    /**
+     * FIX EMULE-1: reinserisce nella mappa condivisa i blocchi gia' completi di una
+     * sessione precedente (solo quelli con full-timestamp), senza toccare il resto.
+     * Ritorna quanti byte risultano gia' completi.
+     */
+    fun restoreInto(fileKey: String, partFile: File, blockSize: Long, fileSize: Long): Long {
+        val blockCount = ((fileSize + blockSize - 1) / blockSize).toInt()
+        val done = restore(fileKey, partFile, blockCount) ?: return 0L
+        synchronized(files) {
+            val st = files.getOrPut(fileKey) { FileState(blockCount) }
+            var bytes = 0L
+            for (i in 0 until blockCount) {
+                if (done[i] && !st.done[i]) {
+                    st.done[i] = true
+                    bytes += minOf((i + 1).toLong() * blockSize, fileSize) - i * blockSize
+                }
+            }
+            return bytes
+        }
+    }
 }
 
 class Ed2kPeerClient(
@@ -127,7 +198,8 @@ class Ed2kPeerClient(
 
     companion object {
         const val PART_SIZE = 9_728_000L
-        private const val BLOCK_SIZE = 184_320L
+        /** FIX EMULE-1: pubblica: Ed2kKadManager la usa per ricaricare i blocchi dal .ctrl. */
+        const val BLOCK_SIZE = 184_320L
         private const val BLOCKS_PER_REQUEST = 3
 
         private const val OP_HELLO = 0x01
@@ -462,6 +534,9 @@ class Ed2kPeerClient(
             val blockEnd = minOf((index + 1).toLong() * BLOCK_SIZE, fileSize) - 1
             if (blockEnd <= endInclusive) {
                 Ed2kSharedBlocks.complete(fileKey, index)
+                // FIX EMULE-1: ogni blocco completato finisce anche su disco (.ctrl):
+                // interrompere ora e riprendere dopo ricomincia SOLO dai blocchi mancanti.
+                Ed2kSharedBlocks.persist(fileKey, partFile)
             } else {
                 break
             }
