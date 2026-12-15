@@ -71,7 +71,7 @@ object FilesVlcScreenBuilder {
                 val incomingDir = File(base, "Incoming").apply { mkdirs() }
                 Ed2kKadManager.transfers.value
                     .filter { it.paused && !it.completed }
-                    .forEach { Ed2kKadManager.resumeTransfer(it.md4Hash, tempDir, incomingDir) }
+                    .forEach { activity.ed2kManager.resumeTransfer(it.md4Hash, tempDir, incomingDir) }
                 refreshFiles(activity)
             })
             ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA TUTTI", "#991B1B", 1f) {
@@ -257,7 +257,7 @@ object FilesVlcScreenBuilder {
             if (transfer.paused) {
                 buttons.addView(UiComponents.compactRowButton(activity, "RIPRENDI", "#16A34A", 1f) {
                     val base = File(UiComponents.getBaseMulePath(activity))
-                    Ed2kKadManager.resumeTransfer(
+                    activity.ed2kManager.resumeTransfer(
                         transfer.md4Hash,
                         File(base, "Temp").apply { mkdirs() },
                         File(base, "Incoming").apply { mkdirs() }
