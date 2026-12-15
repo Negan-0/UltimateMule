@@ -37,6 +37,9 @@ import javax.net.ssl.X509TrustManager
  * FIX IRC-4 (topic): gestione di RPL_TOPIC (332) e del TOPIC live: il topic dei canali XDCC
  * contiene quasi sempre l'URL del loro sito (banner + attesa 30 s) o addirittura link ed2k
  * pronti: ora viene mostrato in console, dove la UI lo rende cliccabile.
+ * FIX IRC-6 (utenti + privato): NAMES 353/366 -> Event.ChannelUsers (tutti i nick del
+ * canale, come la lista utenti di mIRC); Event.PrivateMessage per la query privata;
+ * comando /query e testo libero inviato all'ultimo target della query, come mIRC.
  */
 class IrcXdccEngine(
     val server: String,
@@ -92,6 +95,11 @@ class IrcXdccEngine(
         data class Connected(val server: String, val cloaked: Boolean) : Event()
         data class ChannelJoined(val channel: String, val allJoined: Set<String>) : Event()
         data class ChannelMessage(val from: String, val target: String, val text: String) : Event()
+        /** FIX IRC-6: lista dei nick presenti nel canale (risposta NAMES 353/366). */
+        data class ChannelUsers(val channel: String, val users: List<String>) : Event()
+        /** FIX IRC-6: messaggio PRIVATO (query 1-a-1): il rito "incolla il link del banner"
+         * dei canali XDCC avviene in privato col bot, es. [TILT LIST] <Mule1264>. */
+        data class PrivateMessage(val from: String, val text: String) : Event()
         data class ChannelListStart(val server: String) : Event()
         data class ChannelListItem(val info: IrcChannelInfo) : Event()
         data class ChannelListEnd(val totalFound: Int) : Event()
@@ -129,6 +137,25 @@ class IrcXdccEngine(
     val joinedChannels = linkedSetOf<String>()
     var currentChannel: String? = null
         private set
+
+    /** FIX IRC-6: nick dell'ultima query privata aperta con /query. */
+    var queryTarget: String? = null
+        private set
+
+    /** FIX IRC-6: lista utenti per canale (cache dell'ultimo NAMES ricevuto). */
+    private val channelUsersByChannel = linkedMapOf<String, List<String>>()
+
+    /** FIX IRC-6: accumulo dei nick tra i 353 (multi-riga) e il 366 finale. */
+    private val pendingNamesByChannel = linkedMapOf<String, List<String>>()
+
+    /** FIX IRC-6: chiede al server la lista utenti del canale (NAMES).
+     * Ritorna la cache dell'ultimo NAMES ricevuto per quel canale (se c'e'). */
+    fun requestChannelUsers(channel: String? = null): List<String> {
+        val ch = channel ?: currentChannel ?: return emptyList()
+        val cached = channelUsersByChannel[ch]
+        sendRaw("NAMES $ch")
+        return cached.orEmpty()
+    }
 
     private val botPackRegex = Regex("""#(\d+)\s+\d*x?\s*\[\s*([0-9.,]+\s*[KMGTPBi]+)\s*]\s+(.+)""", RegexOption.IGNORE_CASE)
 
@@ -277,12 +304,18 @@ class IrcXdccEngine(
         if (input.isEmpty()) return
 
         if (!input.startsWith("/")) {
-            val target = currentChannel
+            // FIX IRC-6: se c'e' una query privata aperta (e nessun canale attivo),
+            // il testo va' al nick della query: e' il flusso del rito banner+30s.
+            val target = currentChannel ?: queryTarget
             if (!target.isNullOrBlank()) {
                 sendMessage(target, input)
-                events.tryEmit(Event.ChannelMessage(activeNick, target, input))
+                if (target.startsWith("#")) {
+                    events.tryEmit(Event.ChannelMessage(activeNick, target, input))
+                } else {
+                    emitLog("-> [$target] $input")
+                }
             } else {
-                emitLog("Nessun canale attivo. Usa /list o /join #canale")
+                emitLog("Nessun canale o query attiva. Usa /join #canale o /query nick")
             }
             return
         }
@@ -315,10 +348,23 @@ class IrcXdccEngine(
                     emitLog("Uscito da $ch")
                 }
             }
+            "close" -> {
+                // FIX IRC-6: chiude la query privata (non esce dal canale).
+                if (queryTarget != null) {
+                    emitLog("Query privata con ${queryTarget} chiusa")
+                    queryTarget = null
+                }
+            }
             "msg", "privmsg", "query" -> {
                 if (arg1.isNotBlank() && arg2.isNotBlank()) {
                     sendMessage(arg1, arg2)
                     emitLog("-> [$arg1] $arg2")
+                }
+                if (cmd == "query" && arg1.isNotBlank()) {
+                    // FIX IRC-6: /query NICK apre la finestra privata (come mIRC):
+                    // da qui il testo senza "/" va in privato a quel nick.
+                    queryTarget = arg1
+                    emitLog("Query privata aperta con $arg1 (il testo va' in privato)")
                 }
             }
             "nick" -> if (arg1.isNotBlank()) {
@@ -447,6 +493,29 @@ class IrcXdccEngine(
                 val topicText = msg.trailing.orEmpty()
                 if (topicText.isNotBlank()) emitLog("Topic $topicChannel: $topicText")
             }
+            "353" -> {
+                // FIX IRC-6: RPL_NAMREPLY: ":server 353 nick = #canale :nick1 nick2 @op +v..."
+                // il simbolo (@ + . %) e' il grado dell'utente nel canale: si ripulisce.
+                val namesChannel = msg.params.getOrNull(2)?.trim() ?: return
+                val rawNicks = msg.trailing.orEmpty().trim()
+                if (namesChannel.startsWith("#") && rawNicks.isNotBlank()) {
+                    val users = rawNicks.split(' ')
+                        .map { it.trim().trimStart('@', '+', '.', '%', '~', '&').removePrefix("") }
+                        .filter { it.isNotBlank() && it != activeNick }
+                    if (users.isNotEmpty()) {
+                        pendingNamesByChannel[namesChannel] =
+                            (pendingNamesByChannel[namesChannel] ?: emptyList()) + users
+                    }
+                }
+            }
+            "366" -> {
+                // FIX IRC-6: RPL_ENDOFNAMES: la lista e' completa, si emette l'evento.
+                val namesChannel = msg.params.getOrNull(1)?.trim() ?: return
+                val users = pendingNamesByChannel.remove(namesChannel) ?: return
+                channelUsersByChannel[namesChannel] = users
+                events.tryEmit(Event.ChannelUsers(namesChannel, users))
+                emitLog("Utenti in $namesChannel: ${users.size} (bot e persone)")
+            }
             "433", "432" -> { // Nickname in uso o non valido
                 activeNick = "Mule" + (10000..99999).random()
                 emitLog("Cambio nick automatico in $activeNick...")
@@ -481,6 +550,10 @@ class IrcXdccEngine(
 
         if (text.startsWith('\u0001')) {
             handleCtcp(from, text.trim('\u0001'))
+        } else if (!target.startsWith("#")) {
+            // FIX IRC-6: messaggio in PRIVATO (query 1-a-1): e' la finestra del rito
+            // "incolla il link della pubblicita'" dei canali XDCC (#tilt e simili).
+            events.tryEmit(Event.PrivateMessage(from, text))
         } else {
             events.tryEmit(Event.ChannelMessage(from, target, text))
             checkAndCaptureBotAnnouncement(from, target, text)
@@ -622,6 +695,8 @@ class IrcXdccEngine(
                 if (finalFile.exists()) finalFile.delete()
                 val moved = partFile.renameTo(finalFile)
                 val targetFile = if (moved) finalFile else partFile
+                // FIX NOTIFY-1: notifica visiva+audio anche per il download DCC IRC.
+                com.ultimatemule.app.ed2k.DownloadNotifier.onCompleted(safeName, "mIRC XDCC")
                 events.tryEmit(Event.DownloadComplete(targetFile))
             } else {
                 events.tryEmit(Event.DownloadFailed(safeName, "Interrotto a $received/${offer.size} byte"))
