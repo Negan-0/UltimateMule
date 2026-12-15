@@ -27,6 +27,9 @@ object DownloadNotifier {
 
     private const val CHANNEL_DONE = "download_completions"
     private const val NOTIF_DONE_BASE = 2000
+    /** FIX IRC-8: canale separato per i messaggi privati IRC in arrivo. */
+    private const val CHANNEL_IRC_PRIVATE = "irc_private_messages"
+    private const val NOTIF_IRC_PRIVATE_BASE = 3000
 
     @Volatile
     private var appContext: Context? = null
@@ -90,6 +93,48 @@ object DownloadNotifier {
             val manager = context.getSystemService(NotificationManager::class.java)
             notifySeq = (notifySeq + 1) % 1000
             manager.notify(NOTIF_DONE_BASE + notifySeq, notification)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * FIX IRC-8 (revisione mIRC): messaggio privato IRC in arrivo.
+     * Canale separato da quello dei download (IMPORTANCE_DEFAULT: suona ma non
+     * fa pop-up invadente), titolo col mittente: chi ti contatta si vede subito.
+     * Toccando la notifica si apre l'app. Id stabile per nick: le notifiche dello
+     * stesso mittente si aggiornano, non si accumulano (il contatore preciso sta
+     * nel dialog /query).
+     */
+    fun onPrivateMessage(fromNick: String, text: String) {
+        val context = appContext ?: return
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_IRC_PRIVATE,
+                    "Messaggi privati IRC",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Chi ti scrive in privato su IRC (query)"
+                }
+                manager.createNotificationChannel(channel)
+            }
+
+            val intent = android.content.Intent(context, MainActivity::class.java)
+            val pending = android.app.PendingIntent.getActivity(
+                context, 1, intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, CHANNEL_IRC_PRIVATE)
+                .setSmallIcon(android.R.drawable.sym_def_app_icon)
+                .setContentTitle("IRC: $fromNick ti ha scritto")
+                .setContentText(text.take(120))
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .build()
+            val nickId = (fromNick.hashCode() and 0x7fffffff) % 500
+            manager.notify(NOTIF_IRC_PRIVATE_BASE + nickId, notification)
         } catch (_: Throwable) {
         }
     }
