@@ -22,16 +22,6 @@ import java.util.zip.GZIPInputStream
  * 1) ED2K_KAD -> Restituisce esclusivamente link ed2k://|file|... per il motore eMule
  * 2) TORRENT  -> Restituisce esclusivamente link magnet:? / .torrent (inclusi siti personalizzati)
  * 3) IRC_XDCC -> Restituisce esclusivamente pacchetti Bot XDCC per il motore mIRC
- *
- * FIX RICERCA-1 (filtro categoria): il filtro Video/Audio/Archivi ora FILTRA DAVVERO.
- * Prima il filtro ordinava soltanto (commento "non elimina piu' i risultati"): scegliendo
- * "Video (MKV/MP4/AVI)" i file TXT/ISO/RAR/TAR restavano in elenco, solo piu' in basso.
- * Ora con un filtro attivo restano SOLO i file di quella categoria; con "Tutti i Formati"
- * (default) non si filtra nulla, cosi' ricerche tipo "Mircrew" mostrano tutto quello
- * che la rete ha, e il filtro lo restringe solo se lo chiedi.
- * FIX RICERCA-2 (varianti): si cerca sia la frase completa ("Mircrew 2023 ita") sia la
- * parola piu' lunga/rara ("Mircrew") da sola: la frase e' precisa ma stretta, la parola
- * singola porta TUTTI i file di quell'autore/rete; i risultati si fondono per hash.
  */
 class GlobalSearchEngine(private val configDir: File) {
 
@@ -64,14 +54,19 @@ class GlobalSearchEngine(private val configDir: File) {
 
     companion object {
         const val DEFAULT_CUSTOM_TORRENT_SITES =
-            "https://ilcorsaronero.link/search?q={query}\n" +
-            "https://knaben.eu/search/?q={query}\n" +
-            "https://bitsearch.to/search?q={query}\n" +
-            "https://therarbg.to/get-posts/keywords:{query}" +
-            "https://www.1337xx.to/search/{query}+/1/" +
-            "https://kikass.to/usearch/{query}/"
-        
-            
+            "https://knaben.org/search/{query}/0/1/seeders\n" +
+            "https://bitsearch.eu/search?q={query}\n" +
+            "https://therarbg.to/get-posts/keywords:{query}/\n" +
+            "https://www.1337xx.to/{query}+/1/\n" +
+            "https://kikass.to/{query}/"
+
+        private val MAGNET_REGEX = Regex(
+            """(magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^"'\s<>]*)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BTIH_HEX_REGEX = Regex(
+            """\b([0-9a-fA-F]{40})\b"""
+        )
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -81,11 +76,6 @@ class GlobalSearchEngine(private val configDir: File) {
         .followSslRedirects(true)
         .build()
 
-    /**
-     * FIX RICERCA-2: esattamente cio' che l'utente ha digitato, senza aggiunte di lingua,
-     * ma in DUE varianti: la frase intera (piu' specifica) e la parola piu' rara da sola
-     * (piu' risultati). Es. "Mircrew 2023 ita" -> cerca anche solo "Mircrew".
-     */
     private fun buildSmartQueryVariants(rawQuery: String): List<String> {
         val clean = rawQuery.trim().replace(Regex("\\s+"), " ")
         val tokens = clean.lowercase()
@@ -139,23 +129,18 @@ class GlobalSearchEngine(private val configDir: File) {
 
         val allResults = deduplicatedMap.values.toList()
 
-        // FIX RICERCA-1: il filtro categoria adesso FILTRA davvero (prima ordinava soltanto
-        // e i TXT/ISO/RAR restavano visibili scegliendo "Video"). Con "Tutti i Formati"
-        // (default) nessun file viene escluso: la ricerca grezza mostra tutto.
         val filtered = if (catFilter == FileCategory.ALL) {
             allResults
         } else {
             allResults.filter { it.category == catFilter }
         }
 
-        // Token basati esclusivamente su ciò che hai digitato nella barra di ricerca
         val tokens = cleanQuery.lowercase()
             .replace('.', ' ')
             .replace('_', ' ')
             .split(" ")
             .filter { it.length >= 2 }
 
-        // Ordinamento pulito: priorità ai file che contengono le tue parole chiave nel titolo, ordinati per numero di fonti
         filtered.sortedWith(
             compareByDescending<SearchResult> { res ->
                 catFilter == FileCategory.ALL || res.category == catFilter
@@ -173,7 +158,6 @@ class GlobalSearchEngine(private val configDir: File) {
         val list = mutableListOf<SearchResult>()
         val tokens = variants.first().lowercase().split(" ").filter { it.length >= 2 }
 
-        // A) File annunciati nei Canali IRC attivi
         val snapshot = IrcXdccEngine.sharedChannelPacks.values.toList()
         snapshot.forEach { pack ->
             val lowerName = pack.filename.lowercase().replace('.', ' ').replace('_', ' ')
@@ -206,7 +190,6 @@ class GlobalSearchEngine(private val configDir: File) {
             }
         }
 
-        // B) XDCC.eu
         val xdccEuJob = async {
             val euList = mutableListOf<SearchResult>()
             for (q in variants.take(2)) {
@@ -251,7 +234,6 @@ class GlobalSearchEngine(private val configDir: File) {
             euList
         }
 
-        // C) SunXDCC JSON
         val sunXdccJob = async {
             val sunList = mutableListOf<SearchResult>()
             for (q in variants.take(2)) {
@@ -341,11 +323,17 @@ class GlobalSearchEngine(private val configDir: File) {
     ): List<SearchResult> = coroutineScope {
         val list = mutableListOf<SearchResult>()
 
-        val activeTemplates = if (customSiteTemplates.isNotEmpty()) {
+        val rawTemplates = if (customSiteTemplates.isNotEmpty()) {
             customSiteTemplates
         } else {
             DEFAULT_CUSTOM_TORRENT_SITES.split("\n")
-        }.map { it.trim() }.filter { it.startsWith("http") }
+        }
+
+        val activeTemplates = rawTemplates
+            .flatMap { it.split("\n") }
+            .map { it.trim() }
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .distinct()
 
         // A) Scraper Universale GZIP per tutti i siti Torrent inseriti manualmente dall'utente
         val customSitesJob = async {
@@ -360,44 +348,74 @@ class GlobalSearchEngine(private val configDir: File) {
                 for (q in variants.take(2)) {
                     try {
                         val encoded = URLEncoder.encode(q, "UTF-8")
-                        val targetUrl = if (template.contains("{query}")) {
-                            template.replace("{query}", encoded)
-                        } else if (template.contains("?")) {
-                            "$template$encoded"
-                        } else {
-                            "${template.trimEnd('/')}/search?q=$encoded"
+                        val targetUrl = when {
+                            template.contains("{query}") -> template.replace("{query}", encoded)
+                            template.contains("?") -> "$template$encoded"
+                            else -> "${template.trimEnd('/')}/search?q=$encoded"
                         }
 
                         val html = fetchStringGzip(targetUrl)
                         if (html.isBlank()) continue
 
-                        // Estrae tutti i link magnet presenti nella pagina del sito Torrent
-                        val magnetRegex = Regex("""(magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^"'\s<>]*)""", RegexOption.IGNORE_CASE)
-                        magnetRegex.findAll(html).take(35).forEach { m ->
+                        val seenHashesInPage = linkedSetOf<String>()
+
+                        MAGNET_REGEX.findAll(html).take(35).forEach { m ->
                             val magnet = m.groupValues[1].replace("&amp;", "&")
                             val infoHash = magnet.substringAfter("btih:").substringBefore("&").uppercase()
-                            val rawTitle = extractNameFromMagnet(magnet).ifBlank { q }
-                            val ext = extractExtension(rawTitle, 200)
-                            val fullTitle = ensureExtensionInName(rawTitle, ext)
+                            if (infoHash.isNotBlank() && seenHashesInPage.add(infoHash)) {
+                                val rawTitle = extractNameFromMagnet(magnet).ifBlank { "$q ($siteDomain)" }
+                                val ext = extractExtension(rawTitle, 200)
+                                val fullTitle = ensureExtensionInName(rawTitle, ext)
 
-                            sub.add(
-                                SearchResult(
-                                    title = fullTitle,
-                                    fileExtension = ext,
-                                    category = categorizeByExtension(ext),
-                                    sizeText = "Torrent ($siteDomain)",
-                                    sizeBytes = 0L,
-                                    sources = 50,
-                                    completeSourcesPercent = 100,
-                                    network = NetworkType.TORRENT,
-                                    providerName = "Torrent ($siteDomain)",
-                                    actionPayload = magnet,
-                                    fileHash = infoHash,
-                                    inspectionSummary = buildPreDownloadInspection(
-                                        fullTitle, ext, 0L, infoHash, 50, "Sito Torrent: $siteDomain"
+                                sub.add(
+                                    SearchResult(
+                                        title = fullTitle,
+                                        fileExtension = ext,
+                                        category = categorizeByExtension(ext),
+                                        sizeText = "Torrent ($siteDomain)",
+                                        sizeBytes = 0L,
+                                        sources = 50,
+                                        completeSourcesPercent = 100,
+                                        network = NetworkType.TORRENT,
+                                        providerName = "Torrent ($siteDomain)",
+                                        actionPayload = magnet,
+                                        fileHash = infoHash,
+                                        inspectionSummary = buildPreDownloadInspection(
+                                            fullTitle, ext, 0L, infoHash, 50, "Sito Torrent: $siteDomain"
+                                        )
                                     )
                                 )
-                            )
+                            }
+                        }
+
+                        if (seenHashesInPage.isEmpty()) {
+                            BTIH_HEX_REGEX.findAll(html).take(20).forEach { hm ->
+                                val infoHash = hm.groupValues[1].uppercase()
+                                if (seenHashesInPage.add(infoHash)) {
+                                    val titleBase = "$q - $infoHash.mkv"
+                                    val ext = extractExtension(titleBase, 200)
+                                    val magnet = "magnet:?xt=urn:btih:$infoHash&dn=${URLEncoder.encode(titleBase, "UTF-8")}"
+
+                                    sub.add(
+                                        SearchResult(
+                                            title = titleBase,
+                                            fileExtension = ext,
+                                            category = categorizeByExtension(ext),
+                                            sizeText = "Torrent ($siteDomain)",
+                                            sizeBytes = 0L,
+                                            sources = 25,
+                                            completeSourcesPercent = 100,
+                                            network = NetworkType.TORRENT,
+                                            providerName = "Torrent ($siteDomain)",
+                                            actionPayload = magnet,
+                                            fileHash = infoHash,
+                                            inspectionSummary = buildPreDownloadInspection(
+                                                titleBase, ext, 0L, infoHash, 25, "Sito Torrent: $siteDomain"
+                                            )
+                                        )
+                                    )
+                                }
+                            }
                         }
                     } catch (_: Exception) {}
                 }
@@ -468,11 +486,6 @@ class GlobalSearchEngine(private val configDir: File) {
         val serverCount = Ed2kKadManager.activeServers.size
         val kadNodes = Ed2kKadManager.activeKadNodesCount
 
-        // Server eD2K (UDP) e rete Kad vengono interrogati insieme e uniti per hash;
-        // a parita' di file si tiene il risultato con piu' fonti.
-        // FIX RICERCA-2: ogni variante (frase intera + parola piu' rara) viene
-        // interrogata su TUTTI i server: "Mircrew 2023 ita" trova il file preciso,
-        // "Mircrew" trova tutto il catalogo di quell'autore; i risultati si uniscono.
         for (q in variants.take(2)) {
             val udpHits = ed2kManager.queryEd2kServersUdp(q)
             val kadHits = ed2kManager.searchKadKeyword(q)
