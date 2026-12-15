@@ -76,6 +76,8 @@ data class Ed2kTransfer(
     val activeSources: Int = 0,
     val statusText: String = "In coda",
     val completed: Boolean = false,
+    /** FIX EMULE-2: messo in pausa dall'utente (il job e' fermo, il .part resta). */
+    val paused: Boolean = false,
     val finalFile: File? = null,
     val error: String? = null
 )
@@ -83,6 +85,12 @@ data class Ed2kTransfer(
 /**
  * Motore Nativo Rete eD2K (Multi-server.met) e Rete KAD (Multi-nodes.dat).
  * Completamente separato dal motore BitTorrent.
+ *
+ * FIX EMULE-1 (ripresa): i blocchi completati vengono salvati in <nome>.part.ctrl
+ * accanto al .part e ricaricati al riavvio: un download interrotto RIPRENDE dal
+ * punto in cui era, non ricomincia da zero (la cartella Temp serve proprio a questo).
+ * FIX EMULE-2 (pausa per file): pauseTransfer/resumeTransfer singoli + pausa di
+ * massa; la UI puo' mettere in pausa un file e riprenderlo con un tocco.
  */
 class Ed2kKadManager(private val configDir: File) {
 
@@ -195,7 +203,7 @@ class Ed2kKadManager(private val configDir: File) {
             }
         }
 
-        private fun transferOf(md4Hash: String): Ed2kTransfer? =
+    private fun transferOf(md4Hash: String): Ed2kTransfer? =
             synchronized(transfersLock) { _transfers.value.firstOrNull { it.md4Hash.uppercase() == md4Hash.uppercase() } }
 
         /** Aggiorna solo il trasferimento indicato: gli altri restano come sono. */
@@ -228,6 +236,35 @@ class Ed2kKadManager(private val configDir: File) {
         fun activeTransfers(): List<Ed2kTransfer> =
             _transfers.value.filter { !it.completed && it.error == null }
 
+        /**
+         * FIX EMULE-2: mette in pausa UN solo trasferimento (il .part e il .ctrl
+         * restano su disco: la ripresa parte dai blocchi gia' completati).
+         */
+        fun pauseTransfer(md4Hash: String) {
+            val hash = md4Hash.uppercase()
+            transferJobs.remove(hash)?.cancel()
+            update(hash) {
+                if (it.completed || it.error != null) it
+                else it.copy(paused = true, speedKbps = 0, statusText = "In pausa (file .part mantenuto)")
+            }
+        }
+
+        /**
+         * FIX EMULE-2 + EMULE-1: riprende UN solo trasferimento: riparte il ciclo
+         * fonti+download e i blocchi gia' completati (dal .ctrl) NON si riscaricano.
+         */
+        fun resumeTransfer(md4Hash: String, tempDir: File, incomingDir: File) {
+            val hash = md4Hash.uppercase()
+            val t = transferOf(hash) ?: return
+            if (t.completed) return
+            update(hash) { it.copy(paused = false, error = null, statusText = "Ripresa dal .part: ricerca fonti...") }
+            startEd2kDownload(
+                ed2kLink = "ed2k://|file|${t.fileName}|${t.fileSize}|${hash}|/",
+                tempDir = tempDir,
+                incomingDir = incomingDir
+            )
+        }
+
         /** Ferma i job attivi senza toccare l'elenco: i .part restano su disco. */
         fun pauseAllDownloads() {
             transferJobs.values.forEach { it.cancel() }
@@ -235,7 +272,7 @@ class Ed2kKadManager(private val configDir: File) {
             synchronized(transfersLock) {
                 _transfers.value = _transfers.value.map {
                     if (it.completed || it.error != null) it
-                    else it.copy(speedKbps = 0, statusText = "In pausa (.part mantenuto)")
+                    else it.copy(paused = true, speedKbps = 0, statusText = "In pausa (.part mantenuto)")
                 }
             }
         }
@@ -402,7 +439,7 @@ class Ed2kKadManager(private val configDir: File) {
             }
 
             val buffer = ByteArray(2048)
-            val deadline = System.currentTimeMillis() + PROBE_COLLECT_MS
+			val deadline = System.currentTimeMillis() + PROBE_COLLECT_MS
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val datagram = DatagramPacket(buffer, buffer.size)
@@ -423,7 +460,7 @@ class Ed2kKadManager(private val configDir: File) {
                     val files = readLeInt(payload, 8)
                     if (users > 0) server.users = users
                     if (files > 0) server.files = files
-					aliveKeys.add(key)
+                    aliveKeys.add(key)
                 } catch (_: Exception) {
                 }
             }
@@ -772,6 +809,23 @@ class Ed2kKadManager(private val configDir: File) {
             var downloaded = 0L
             val clientHash = getOrCreateClientHash()
 
+            // FIX EMULE-1: ripresa reale dal .part: i blocchi completati nella
+            // sessione precedente (salvati nel .ctrl) tornano nella mappa condivisa
+            // e non vengono richiesti di nuovo. "interrompi e riprendi" funziona.
+            val resumedBytes = Ed2kSharedBlocks.restoreInto(
+                md4Hash.uppercase(), partFile, Ed2kPeerClient.BLOCK_SIZE, fileSize
+            )
+            if (resumedBytes > 0L) {
+                downloaded = resumedBytes
+                update(md4Hash) {
+                    it.copy(
+                        downloadedBytes = resumedBytes,
+                        progressPercent = if (fileSize > 0) ((resumedBytes * 100) / fileSize).toInt().coerceIn(0, 100) else 0,
+                        statusText = "Ripresa dal .part: ${resumedBytes / 1024} KB gia' completati"
+                    )
+                }
+            }
+
             // FIX "mai scarica": ciclo persistente. Finché il job è vivo e il file
             // non è completo, si ricercano le fonti e si riprova, senza limite di tentativi.
             while (!completed && selfJob?.isActive == true) {
@@ -825,9 +879,9 @@ class Ed2kKadManager(private val configDir: File) {
                                 val peerClient = Ed2kPeerClient(
                                     peerIp = peer.ip,
                                     peerPort = peer.port,
-									fileHash = hexToBytes(md4Hash),
+                                    fileHash = hexToBytes(md4Hash),
                                     fileSize = fileSize,
-                                    partFile = partFile,
+									partFile = partFile,
                                     clientHash = clientHash,
                                     // FIX KAD-15: la porta TCP dichiarata ai peer e'
                                     // quella configurata nelle impostazioni.
@@ -894,6 +948,8 @@ class Ed2kKadManager(private val configDir: File) {
                 // ri-download dello stesso file nella stessa sessione risulterebbe
                 // "gia' completo" con il file vuoto.
                 Ed2kSharedBlocks.forget(md4Hash.uppercase())
+                // FIX EMULE-1: a file completato il contatore di blocchi non serve piu'
+                try { File(partFile.parentFile, partFile.name + ".ctrl").delete() } catch (_: Exception) {}
                 // FIX D20: il file si dichiara completo SOLO quando il peer ha davvero
                 // scaricato tutto (ok = done.all). Niente più "Completato" con file di zeri.
                 if (finalFile.exists()) finalFile.delete()
@@ -916,6 +972,14 @@ class Ed2kKadManager(private val configDir: File) {
                             statusText = "Download finito ma impossibile spostare in Incoming (file occupato?)"
                         )
                     }
+                }
+                // FIX NOTIFY-1: "Superman completato" — notifica visiva+audio.
+                // Fuori dalla lambda update{} (che deve tornare Ed2kTransfer puro).
+                if (renamed && finalFile.exists()) {
+                    DownloadNotifier.onCompleted(
+                        transferOf(md4Hash)?.fileName ?: finalFile.name,
+                        "eMule"
+                    )
                 }
             } else {
                 update(md4Hash) {
@@ -1207,7 +1271,7 @@ class Ed2kKadManager(private val configDir: File) {
         if (bytes.size < 5) return result
 
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-		val header = buf.get().toInt() and 0xFF
+        val header = buf.get().toInt() and 0xFF
         if (header != 0x0E && header != 0xE0) return result
 
         val serverCount = buf.int
