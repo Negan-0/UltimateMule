@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.ultimatemule.app.ed2k.DownloadNotifier
 import com.ultimatemule.app.ed2k.Ed2kKadManager
 import com.ultimatemule.app.irc.IrcXdccEngine
 import com.ultimatemule.app.player.VlcPlayerManager
@@ -69,6 +70,7 @@ class MainActivity : Activity() {
         StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
 
         val configDir = File(UiComponents.getBaseMulePath(this), "Config")
+        DownloadNotifier.init(this)
         ed2kManager = Ed2kKadManager(configDir)
         torrentEngine = TorrentStreamEngine(this)
         vlcManager = VlcPlayerManager(this)
