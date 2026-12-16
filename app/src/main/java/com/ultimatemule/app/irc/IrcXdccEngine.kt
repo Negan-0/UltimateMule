@@ -5,6 +5,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,19 +30,26 @@ import javax.net.ssl.X509TrustManager
  * Motore mIRC + XDCC con Protezione/Offuscamento IP (+x/+i Cloaking, Anti-CTCP Leak, Proxy SOCKS5 e SSL).
  * Coda di scrittura rigorosamente sequenziale (FIFO) per evitare il rifiuto dell'handshake dai server IRC.
  *
- * FIX IRC-1 (porta 0): la porta arrivava non inizializzata/vuota dalle impostazioni e il socket
- * tentava di collegarsi a "server:0" — connessione sempre fallita dopo 15 s. Ora la porta e'
- * validata e, se non usabile, si prova una catena di fallback per trovare quella aperta.
- * FIX IRC-2 (fallback): catena 6697-TLS (se SSL attivo) -> 6667 -> 7000 -> 6660; ogni tentativo
- * e' registrato nel log con il motivo dell'eventuale fallimento.
- * FIX IRC-3 (timeout): 15 s per tentativo, e alla fine il messaggio dice QUANTE porte sono state
- * provate e perche', invece del solo "failed Port (0)".
- * FIX IRC-4 (topic): gestione di RPL_TOPIC (332) e del TOPIC live: il topic dei canali XDCC
- * contiene quasi sempre l'URL del loro sito (banner + attesa 30 s) o addirittura link ed2k
- * pronti: ora viene mostrato in console, dove la UI lo rende cliccabile.
- * FIX IRC-6 (utenti + privato): NAMES 353/366 -> Event.ChannelUsers (tutti i nick del
- * canale, come la lista utenti di mIRC); Event.PrivateMessage per la query privata;
- * comando /query e testo libero inviato all'ultimo target della query, come mIRC.
+ * FIX IRC-DCC1 (download nella scheda Download): ogni download DCC ha una riga
+ * propria con PAUSA/RIPRENDI/ANTEPRIMA come eMule: i trasferimenti vivono in una
+ * StateFlow pubblica (dccTransfers) che la scheda Download osserva e disegna.
+ * FIX IRC-DCC2 (pausa per file): pauseDccDownload() chiude il socket DCC ma
+ * LASCIA il .part in Temp: la ripartenza NON ricomincia da zero.
+ * FIX IRC-DCC3 (ripresa): al momento della RIPRESA si richiede di nuovo il
+ * pacchetto al bot; appena arriva il DCC SEND, se il .part esiste gia', parte
+ * la trattativa DCC RESUME/ACCEPT (quella vera di mIRC):
+ *   1) client -> bot: "DCC RESUME <file> <pos> <port>"
+ *   2a) bot -> client: "DCC ACCEPT <file> <pos> <port>"  => il flusso dati
+ *       riparte ESATTAMENTE dal byte <pos>: si appende e si ACKa da li'.
+ *   2b) il bot non supporta la ripresa e riptara con un nuovo DCC SEND da
+ *       zero: il client scarta (senza scrivere) i primi <pos> byte del flusso
+ *       (gia' posseduti nel .part) e poi appende il resto: il risultato e'
+ *       identico, nessun byte perso.
+ * FIX IRC-DCC4 (anteprima): il .part resta sempre sul disco durante il
+ * download (FileOutputStream in append + sync ogni secondo): l'ANTEPRIMA VLC
+ * funziona in qualunque momento, come con eMule.
+ * FIX IRC-DCC5 (velocita' reale): la velocita' mostrata e' quella misurata
+ * sul socket (KB/s), non un numero fisso.
  */
 class IrcXdccEngine(
     val server: String,
@@ -81,9 +91,65 @@ class IrcXdccEngine(
         val sizeText: String
     )
 
+    /**
+     * FIX IRC-DCC1: stato di UN download DCC, con gli stessi concetti di
+     * Ed2kTransfer (nome, byte ricevuti/totali, velocita', pausa, completato,
+     * errore, file .part) cosi' la scheda Download lo disegna uguale agli altri.
+     */
+    data class DccTransfer(
+        val id: String,
+        val botNick: String,
+        val fileName: String,
+        val totalBytes: Long,
+        val receivedBytes: Long = 0L,
+        val speedKbps: Long = 0L,
+        val paused: Boolean = false,
+        val completed: Boolean = false,
+        val error: String? = null,
+        val partFile: File? = null,
+        val finalFile: File? = null,
+        val statusText: String = "In attesa del bot..."
+    )
+
     companion object {
         val sharedChannelPacks: MutableMap<String, ChannelPackItem> =
             Collections.synchronizedMap(linkedMapOf())
+
+        /** FIX IRC-DCC1: stato di tutti i download DCC visibili alla scheda Download. */
+        private val _dccTransfers = MutableStateFlow<List<DccTransfer>>(emptyList())
+        val dccTransfers: StateFlow<List<DccTransfer>> = _dccTransfers.asStateFlow()
+
+        private fun updateDccTransfer(id: String, transform: (DccTransfer) -> DccTransfer) {
+            synchronized(_dccTransfers) {
+                val list = _dccTransfers.value.toMutableList()
+                val idx = list.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    list[idx] = transform(list[idx])
+                    _dccTransfers.value = list
+                }
+            }
+        }
+
+        private fun addDccTransfer(transfer: DccTransfer) {
+            synchronized(_dccTransfers) {
+                val list = _dccTransfers.value.toMutableList()
+                // FIX IRC-DCC3: se lo stesso file e' gia' in lista (ripresa), si
+                // aggiorna la riga esistente, non si duplica.
+                val existing = list.indexOfFirst { it.id == transfer.id }
+                if (existing >= 0) list[existing] = transfer
+                else list.add(0, transfer)
+                _dccTransfers.value = list
+            }
+        }
+
+        private fun removeDccTransferById(id: String) {
+            synchronized(_dccTransfers) {
+                _dccTransfers.value = _dccTransfers.value.filter { it.id != id }
+            }
+        }
+
+        fun findDccTransfer(id: String): DccTransfer? =
+            _dccTransfers.value.firstOrNull { it.id == id }
 
         /** FIX IRC-1/2: catena di porte di fallback provate in ordine. */
         private val PORT_FALLBACKS = intArrayOf(6667, 6697, 7000, 6660)
@@ -95,10 +161,7 @@ class IrcXdccEngine(
         data class Connected(val server: String, val cloaked: Boolean) : Event()
         data class ChannelJoined(val channel: String, val allJoined: Set<String>) : Event()
         data class ChannelMessage(val from: String, val target: String, val text: String) : Event()
-        /** FIX IRC-6: lista dei nick presenti nel canale (risposta NAMES 353/366). */
         data class ChannelUsers(val channel: String, val users: List<String>) : Event()
-        /** FIX IRC-6: messaggio PRIVATO (query 1-a-1): il rito "incolla il link del banner"
-         * dei canali XDCC avviene in privato col bot, es. [TILT LIST] <Mule1264>. */
         data class PrivateMessage(val from: String, val text: String) : Event()
         data class ChannelListStart(val server: String) : Event()
         data class ChannelListItem(val info: IrcChannelInfo) : Event()
@@ -130,7 +193,19 @@ class IrcXdccEngine(
     private var isRegisteredOnServer: Boolean = false
     private var listedChannelCount = 0
 
-    /** FIX IRC-1/2: porta su cui la connessione e' AVVENUTA davvero (per log e riconnessione). */
+    /** FIX IRC-DCC2: socket dei download DCC aperti, per id trasferimento. */
+    private val dccSockets = Collections.synchronizedMap(linkedMapOf<String, Socket>())
+    /** FIX IRC-DCC2: id dei trasferimenti messi in pausa dall'utente. */
+    private val dccPausedIds = Collections.synchronizedSet(mutableSetOf<String>())
+    /** FIX IRC-DCC3: (bot, pack) da richiedere alla RIPRESA, per id. */
+    private val resumeRequests = Collections.synchronizedMap(linkedMapOf<String, Pair<String, Int>>())
+    /**
+     * FIX IRC-DCC3: offerte DCC SEND in attesa: se il .part esiste si manda prima
+     * "DCC RESUME" e si aspetta l'ACCEPT del bot prima di collegarsi al socket.
+     * Chiave = transferId, valore = offerta in sospeso.
+     */
+    private val pendingResumeOffers = Collections.synchronizedMap(linkedMapOf<String, DccOffer>())
+
     var connectedPort: Int = 0
         private set
 
@@ -138,18 +213,12 @@ class IrcXdccEngine(
     var currentChannel: String? = null
         private set
 
-    /** FIX IRC-6: nick dell'ultima query privata aperta con /query. */
     var queryTarget: String? = null
         private set
 
-    /** FIX IRC-6: lista utenti per canale (cache dell'ultimo NAMES ricevuto). */
     private val channelUsersByChannel = linkedMapOf<String, List<String>>()
-
-    /** FIX IRC-6: accumulo dei nick tra i 353 (multi-riga) e il 366 finale. */
     private val pendingNamesByChannel = linkedMapOf<String, List<String>>()
 
-    /** FIX IRC-6: chiede al server la lista utenti del canale (NAMES).
-     * Ritorna la cache dell'ultimo NAMES ricevuto per quel canale (se c'e'). */
     fun requestChannelUsers(channel: String? = null): List<String> {
         val ch = channel ?: currentChannel ?: return emptyList()
         val cached = channelUsersByChannel[ch]
@@ -168,10 +237,6 @@ class IrcXdccEngine(
         connectionJob = scope.launch(Dispatchers.IO) {
             var lastError: String = "nessun tentativo"
             try {
-                // FIX IRC-1/2: la porta richiesta e la catena di fallback.
-                // Una porta richiesta valida viene provata per prima; se non
-                // accetta la connessione si passa alle altre. L'SSL si prova
-                // solo dove richiesto (e su 6697).
                 val wanted = if (port in 1..65535) port else 0
                 val chain = buildList {
                     if (wanted > 0) add(wanted)
@@ -214,7 +279,6 @@ class IrcXdccEngine(
 
                 emitLog("Collegato a $server:$connectedPort! Handshake IRC in corso...")
 
-                // Avvia il singolo consumer FIFO per garantire l'ordine rigoroso dei comandi RFC 2812
                 writerJob = launch(Dispatchers.IO) {
                     for (cmdLine in outgoingQueue) {
                         try {
@@ -226,7 +290,6 @@ class IrcXdccEngine(
                     }
                 }
 
-                // Handshake RFC 2812 in ordine garantito: prima NICK, poi USER (bitmask 8 = +i invisibile)
                 val anonIdent = "u" + (1000..9999).random()
                 sendRaw("NICK $activeNick")
                 sendRaw("USER $anonIdent 8 * :mIRC Client")
@@ -253,10 +316,6 @@ class IrcXdccEngine(
         }
     }
 
-    /**
-     * FIX IRC-2: la creazione del socket riceve la porta da provare e se usare
-     * TLS per questo tentativo. Il timeout di connessione e' 15 s per porta.
-     */
     private fun createProtectedSocket(candidatePort: Int, tls: Boolean): Socket {
         val useProxy = socksProxyHost.isNotBlank() && socksProxyPort in 1..65535
         val baseSocket = if (useProxy) {
@@ -293,6 +352,9 @@ class IrcXdccEngine(
         sendRaw("QUIT :Client closed")
         writerJob?.cancel()
         connectionJob?.cancel()
+        // FIX IRC-DCC2: alla disconnessione si fermano anche i download DCC
+        // (i .part restano in Temp: la ripresa e' possibile al prossimo giro).
+        pauseAllDccDownloads()
         joinedChannels.clear()
         currentChannel = null
         isRegisteredOnServer = false
@@ -304,8 +366,6 @@ class IrcXdccEngine(
         if (input.isEmpty()) return
 
         if (!input.startsWith("/")) {
-            // FIX IRC-6: se c'e' una query privata aperta (e nessun canale attivo),
-            // il testo va' al nick della query: e' il flusso del rito banner+30s.
             val target = currentChannel ?: queryTarget
             if (!target.isNullOrBlank()) {
                 sendMessage(target, input)
@@ -349,7 +409,6 @@ class IrcXdccEngine(
                 }
             }
             "close" -> {
-                // FIX IRC-6: chiude la query privata (non esce dal canale).
                 if (queryTarget != null) {
                     emitLog("Query privata con ${queryTarget} chiusa")
                     queryTarget = null
@@ -361,8 +420,6 @@ class IrcXdccEngine(
                     emitLog("-> [$arg1] $arg2")
                 }
                 if (cmd == "query" && arg1.isNotBlank()) {
-                    // FIX IRC-6: /query NICK apre la finestra privata (come mIRC):
-                    // da qui il testo senza "/" va in privato a quel nick.
                     queryTarget = arg1
                     emitLog("Query privata aperta con $arg1 (il testo va' in privato)")
                 }
@@ -414,6 +471,77 @@ class IrcXdccEngine(
     fun requestPack(botNick: String, packNumber: Int) {
         sendRaw("PRIVMSG $botNick :xdcc send #$packNumber")
         emitLog("Richiesto pacchetto #$packNumber al bot $botNick")
+        // FIX IRC-DCC3: si ricorda (bot, pack) per ogni download: alla RIPRESA
+        // si sa esattamente cosa chiedere di nuovo al bot.
+        lastRequestedPack[botNick] = packNumber
+    }
+
+    /** FIX IRC-DCC3: ultimo pacchetto richiesto per bot (per la ripresa DCC). */
+    private val lastRequestedPack = Collections.synchronizedMap(linkedMapOf<String, Int>())
+
+    // =========================================================================
+    // FIX IRC-DCC2/3: PAUSA / RIPRESA / RIMUOVI del download DCC per file.
+    // =========================================================================
+
+    /**
+     * FIX IRC-DCC2: mette in PAUSA un download DCC: chiude il socket dati ma
+     * il .part resta in Temp con tutti i byte gia' ricevuti.
+     */
+    fun pauseDccDownload(transferId: String) {
+        dccPausedIds.add(transferId)
+        try { dccSockets.remove(transferId)?.close() } catch (_: Exception) {}
+        updateDccTransfer(transferId) {
+            it.copy(paused = true, speedKbps = 0L, statusText = "In pausa (byte conservati: ${it.receivedBytes})")
+        }
+        emitLog("Download DCC in pausa: ${findDccTransfer(transferId)?.fileName ?: transferId}")
+    }
+
+    /**
+     * FIX IRC-DCC3: RIPRENDE il download in pausa: si richiede lo stesso
+     * pacchetto allo stesso bot; quando il bot riptira il DCC SEND, il .part
+     * esiste gia' e parte la trattativa DCC RESUME (vedi handleCtcpDccSend).
+     */
+    fun resumeDccDownload(transferId: String) {
+        val transfer = findDccTransfer(transferId) ?: return
+        if (transfer.completed) return
+        dccPausedIds.remove(transferId)
+        updateDccTransfer(transferId) {
+            it.copy(paused = false, error = null, statusText = "Ripresa: richiesta del pacchetto al bot...")
+        }
+        // FIX IRC-DCC3: la coppia (bot, pack) della ripresa viene da
+        // resumeRequests (se registrata) o dall'ultimo pacchetto chiesto al
+        // bot del trasferimento (lastRequestedPack).
+        val request = resumeRequests[transferId]
+            ?: lastRequestedPack[transfer.botNick]?.let { pack -> transfer.botNick to pack }
+        if (request != null) {
+            requestPack(request.first, request.second)
+            emitLog("Richiesta di ripresa inviata a ${request.first} per il pacchetto #${request.second}")
+        } else {
+            updateDccTransfer(transferId) {
+                it.copy(statusText = "Ripresa: in attesa del nuovo DCC SEND dal bot...")
+            }
+        }
+    }
+
+    /** Mette in pausa tutti i download DCC (usato alla disconnessione IRC). */
+    fun pauseAllDccDownloads() {
+        _dccTransfers.value
+            .filter { !it.completed && !it.paused }
+            .forEach { pauseDccDownload(it.id) }
+    }
+
+    /** Rimuove il trasferimento dall'elenco (il .part NON viene cancellato). */
+    fun removeDccDownload(transferId: String, deletePart: Boolean = false) {
+        dccPausedIds.add(transferId)
+        try { dccSockets.remove(transferId)?.close() } catch (_: Exception) {}
+        if (deletePart) {
+            findDccTransfer(transferId)?.partFile?.let { part ->
+                try { if (part.exists()) part.delete() } catch (_: Exception) {}
+            }
+        }
+        removeDccTransferById(transferId)
+        resumeRequests.remove(transferId)
+        pendingResumeOffers.remove(transferId)
     }
 
     private fun sendRaw(line: String) {
@@ -423,7 +551,6 @@ class IrcXdccEngine(
     private fun emitLog(text: String) = events.tryEmit(Event.Log(text))
 
     private fun handleLine(line: String) {
-        // Risposta immediata ai PING anti-spoof (sia "PING :token" che ":srv PING :token")
         if (line.startsWith("PING ", ignoreCase = true)) {
             val token = line.substring(5).trim()
             sendRaw("PONG $token")
@@ -441,7 +568,6 @@ class IrcXdccEngine(
                 msg.params.firstOrNull()?.takeIf { it.isNotBlank() }?.let { confirmedNick ->
                     activeNick = confirmedNick
                 }
-                // Applica il cloaking IP una sola volta dopo la conferma 001 del server
                 if (ipCloakMode) {
                     sendRaw("MODE $activeNick +ix")
                     emitLog("Scudo Privacy IRC attivato: MODE $activeNick +ix")
@@ -481,26 +607,21 @@ class IrcXdccEngine(
                 emitLog("Fine /list: trovati $listedChannelCount canali.")
             }
             "332" -> {
-                // FIX IRC-4: RPL_TOPIC, inviato dal server quando ENTRIAMO in un canale
-                // (non durante la /list, che usa 322: niente alluvione di topic).
                 val topicChannel = msg.params.getOrNull(1) ?: return
                 val topicText = msg.trailing.orEmpty()
                 if (topicText.isNotBlank()) emitLog("Topic $topicChannel: $topicText")
             }
             "TOPIC" -> {
-                // FIX IRC-4: cambio topic a runtime mentre siamo dentro il canale.
                 val topicChannel = msg.params.firstOrNull() ?: return
                 val topicText = msg.trailing.orEmpty()
                 if (topicText.isNotBlank()) emitLog("Topic $topicChannel: $topicText")
             }
             "353" -> {
-                // FIX IRC-6: RPL_NAMREPLY: ":server 353 nick = #canale :nick1 nick2 @op +v..."
-                // il simbolo (@ + . %) e' il grado dell'utente nel canale: si ripulisce.
                 val namesChannel = msg.params.getOrNull(2)?.trim() ?: return
                 val rawNicks = msg.trailing.orEmpty().trim()
                 if (namesChannel.startsWith("#") && rawNicks.isNotBlank()) {
                     val users = rawNicks.split(' ')
-                        .map { it.trim().trimStart('@', '+', '.', '%', '~', '&').removePrefix("") }
+                        .map { it.trim().trimStart('@', '+', '.', '%', '~', '&').removePrefix("\u0003") }
                         .filter { it.isNotBlank() && it != activeNick }
                     if (users.isNotEmpty()) {
                         pendingNamesByChannel[namesChannel] =
@@ -509,19 +630,18 @@ class IrcXdccEngine(
                 }
             }
             "366" -> {
-                // FIX IRC-6: RPL_ENDOFNAMES: la lista e' completa, si emette l'evento.
                 val namesChannel = msg.params.getOrNull(1)?.trim() ?: return
                 val users = pendingNamesByChannel.remove(namesChannel) ?: return
                 channelUsersByChannel[namesChannel] = users
                 events.tryEmit(Event.ChannelUsers(namesChannel, users))
                 emitLog("Utenti in $namesChannel: ${users.size} (bot e persone)")
             }
-            "433", "432" -> { // Nickname in uso o non valido
+            "433", "432" -> {
                 activeNick = "Mule" + (10000..99999).random()
                 emitLog("Cambio nick automatico in $activeNick...")
                 sendRaw("NICK $activeNick")
             }
-            "451" -> { // ERR_NOTREGISTERED: reinvia registrazione se richiesto
+            "451" -> {
                 if (!isRegisteredOnServer) {
                     val anonIdent = "u" + (1000..9999).random()
                     sendRaw("NICK $activeNick")
@@ -534,7 +654,13 @@ class IrcXdccEngine(
                 if (text.startsWith('\u0001')) {
                     handleCtcp(from, text.trim('\u0001'))
                 } else {
-                    emitLog("[$from] $text")
+                    // FIX IRC-DCC3: il bot risponde alla RESUME in NOTICE:
+                    // "DCC RESUME accepted/rejected" va' mostrato come log di ripresa.
+                    if (text.contains("Resume", ignoreCase = true)) {
+                        emitLog("[resume] $from: $text")
+                    } else {
+                        emitLog("[$from] $text")
+                    }
                     checkAndCaptureBotAnnouncement(from, currentChannel ?: "#irc", text)
                 }
             }
@@ -551,8 +677,6 @@ class IrcXdccEngine(
         if (text.startsWith('\u0001')) {
             handleCtcp(from, text.trim('\u0001'))
         } else if (!target.startsWith("#")) {
-            // FIX IRC-6: messaggio in PRIVATO (query 1-a-1): e' la finestra del rito
-            // "incolla il link della pubblicita'" dei canali XDCC (#tilt e simili).
             events.tryEmit(Event.PrivateMessage(from, text))
         } else {
             events.tryEmit(Event.ChannelMessage(from, target, text))
@@ -583,11 +707,7 @@ class IrcXdccEngine(
     private fun handleCtcp(from: String, payload: String) {
         val upper = payload.uppercase()
         if (upper.startsWith("DCC ")) {
-            val offer = parseDccSend(from, payload) ?: return
-            events.tryEmit(Event.DccOfferReceived(offer))
-            if (autoAcceptDcc) {
-                scope.launch(Dispatchers.IO) { startDccDownload(offer) }
-            }
+            handleCtcpDcc(from, payload)
             return
         }
 
@@ -603,6 +723,80 @@ class IrcXdccEngine(
                 emitLog("Protetto da scansione CTCP VERSION di $from (Risposto: mIRC PC)")
             } else {
                 emitLog("Bloccata richiesta di tracciamento CTCP ($upper) da $from")
+            }
+        }
+    }
+
+    /**
+     * FIX IRC-DCC3: gestione del trio CTCP DCC: SEND / ACCEPT / RESUME.
+     *
+     * SEND   -> nuovo pacchetto in arrivo: se il .part esiste con dei byte si
+     *           manda DCC RESUME e si attende ACCEPT (non ci si collega!),
+     *           altrimenti si scarica subito da zero.
+     * ACCEPT -> il bot onora la ripresa: ci si collega e si appende da <pos>.
+     * RESUME -> (noi non lo riceviamo mai come client) ignorato.
+     */
+    private fun handleCtcpDcc(from: String, payload: String) {
+        val args = payload.removePrefix("DCC ").trim()
+        val verb = args.substringBefore(' ').uppercase()
+
+        when (verb) {
+            "ACCEPT" -> {
+                // "DCC ACCEPT <filename> <position> <port>"
+                val parts = args.removePrefix("ACCEPT ").trim().split(' ').filter { it.isNotBlank() }
+                val filename = parts.getOrNull(0) ?: return
+                val position = parts.getOrNull(1)?.toLongOrNull() ?: return
+                val port = parts.getOrNull(2)?.toIntOrNull() ?: 0
+
+                val transferId = transferIdOf(from, sanitizeFilename(filename))
+                val offer = pendingResumeOffers.remove(transferId)
+                if (offer != null && offer.port == port) {
+                    emitLog("DCC ACCEPT da $from: ripresa autorizzata dal byte $position")
+                    events.tryEmit(Event.DccOfferReceived(offer))
+                    if (autoAcceptDcc) {
+                        scope.launch(Dispatchers.IO) {
+                            startDccDownload(offer, resumeFromByte = position)
+                        }
+                    }
+                }
+            }
+            "RESUME" -> {
+                // Arriva solo se QUALCUNO chiede a noi la ripresa: non applicabile.
+            }
+            "SEND" -> {
+                val offer = parseDccSend(from, payload) ?: return
+                events.tryEmit(Event.DccOfferReceived(offer))
+
+                val safeName = sanitizeFilename(offer.filename)
+                val transferId = transferIdOf(offer.botNick, safeName)
+                val partFile = File(tempDir, "$safeName.part")
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+
+                if (autoAcceptDcc && existingBytes in 1 until offer.size) {
+                    // FIX IRC-DCC3: .part gia' presente -> trattativa RESUME:
+                    // si chiede al bot di ripartire da existingBytes e si aspetta
+                    // l'ACCEPT prima di collegarsi (come fa mIRC).
+                    addDccTransfer(
+                        DccTransfer(
+                            id = transferId,
+                            botNick = offer.botNick,
+                            fileName = safeName,
+                            totalBytes = offer.size,
+                            receivedBytes = existingBytes,
+                            paused = false,
+                            completed = false,
+                            partFile = partFile,
+                            statusText = "Ripresa DCC: attesa ACCEPT dal bot (byte $existingBytes)"
+                        )
+                    )
+                    pendingResumeOffers[transferId] = offer
+                    sendRaw("PRIVMSG ${offer.botNick} :\u0001DCC RESUME ${offer.filename} $existingBytes ${offer.port}\u0001")
+                    emitLog("Inviato DCC RESUME a ${offer.botNick}: file $safeName dal byte $existingBytes")
+                } else if (autoAcceptDcc) {
+                    scope.launch(Dispatchers.IO) {
+                        startDccDownload(offer, resumeFromByte = 0L)
+                    }
+                }
             }
         }
     }
@@ -641,15 +835,68 @@ class IrcXdccEngine(
         return name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
     }
 
-    private suspend fun startDccDownload(offer: DccOffer) = withContext(Dispatchers.IO) {
+    /** Identificatore stabile del trasferimento: bot + nome file sicuro. */
+    private fun transferIdOf(botNick: String, safeName: String): String = "$botNick::$safeName"
+
+    /**
+     * FIX IRC-DCC2/3/4: ciclo di download DCC con pausa dal'utente e ripresa.
+     *
+     * resumeFromByte > 0: il bot ha ACCETTATO la ripresa -> il flusso dati
+     * inizia proprio da quel byte: si appende direttamente.
+     * resumeFromByte == 0 ma .part presente (il bot ha ignorato la RESUME e
+     * riptira da zero): si scartano i primi byte gia' posseduti (senza
+     * scriverli, ma ACKando la posizione del flusso del bot, cosi' il bot non
+     * si blocca) e si appende il resto.
+     */
+    private suspend fun startDccDownload(offer: DccOffer, resumeFromByte: Long) = withContext(Dispatchers.IO) {
         val safeName = sanitizeFilename(offer.filename)
         tempDir.mkdirs()
         incomingDir.mkdirs()
 
         val partFile = File(tempDir, "$safeName.part")
         val finalFile = File(incomingDir, safeName)
+        val transferId = transferIdOf(offer.botNick, safeName)
 
-        emitLog("Download DCC da ${offer.botNick}: $safeName (${offer.size / 1024} KB)")
+        // Byte gia' nel .part: se il bot riparte da zero vanno SCARTATI (gia' li'
+        // abbiamo); se il bot e' partito da resumeFromByte coincidono.
+        val existingPartBytes = if (partFile.exists()) partFile.length() else 0L
+        val honoredResume = resumeFromByte > 0L && resumeFromByte == existingPartBytes
+
+        // filePos = byte del FILE posseduti (partenza del .part)
+        val fileStart = when {
+            honoredResume -> resumeFromByte
+            existingPartBytes in 1 until offer.size -> existingPartBytes
+            else -> 0L
+        }
+        // streamPos = byte consumati dal flusso del bot (per gli ACK)
+        val streamStart = if (honoredResume) resumeFromByte else 0L
+        // byte da buttare via all'inizio del flusso (bot ripartito da zero)
+        val discardBytes = if (honoredResume) 0L else fileStart
+
+        addDccTransfer(
+            DccTransfer(
+                id = transferId,
+                botNick = offer.botNick,
+                fileName = safeName,
+                totalBytes = offer.size,
+                receivedBytes = fileStart,
+                paused = false,
+                completed = false,
+                partFile = partFile,
+                finalFile = finalFile,
+                statusText = if (fileStart > 0) {
+                    "Ripresa dal byte $fileStart su ${offer.size} ${if (honoredResume) "(DCC ACCEPT)" else "(scarto byte gia' posseduti)"}"
+                } else {
+                    "Connessione al bot ${offer.botNick}..."
+                }
+            )
+        )
+        resumeRequests.remove(transferId)
+
+        emitLog(
+            "Download DCC da ${offer.botNick}: $safeName (${offer.size / 1024} KB)" +
+                    (if (fileStart > 0) " [ripresa da $fileStart byte]" else "")
+        )
 
         var dccSocket: Socket? = null
         try {
@@ -661,50 +908,111 @@ class IrcXdccEngine(
             }
             s.connect(InetSocketAddress(offer.ip, offer.port), 30_000)
             dccSocket = s
+            dccSockets[transferId] = s
             val input = s.getInputStream()
             val output = s.getOutputStream()
 
-            var received = 0L
+            var filePos = fileStart
+            var streamPos = streamStart
+            var toDiscard = discardBytes
             var lastTime = System.currentTimeMillis()
-            var lastBytes = 0L
+            var lastBytes = filePos
             val buffer = ByteArray(64 * 1024)
 
-            FileOutputStream(partFile).use { fos ->
-                while (received < offer.size) {
-                    val toRead = minOf(buffer.size.toLong(), offer.size - received).toInt()
+            updateDccTransfer(transferId) { it.copy(statusText = "In download da ${offer.botNick}") }
+
+            FileOutputStream(partFile, true).use { fos ->
+                while (filePos < offer.size) {
+                    if (dccPausedIds.contains(transferId)) {
+                        // FIX IRC-DCC2: PAUSA: il .part resta su disco, il socket si chiude.
+                        updateDccTransfer(transferId) {
+                            it.copy(paused = true, speedKbps = 0L, statusText = "In pausa (conservati $filePos byte)")
+                        }
+                        try { s.close() } catch (_: Exception) {}
+                        dccSockets.remove(transferId)
+                        pendingResumeOffers.remove(transferId)
+                        return@withContext
+                    }
+
+                    val toRead = minOf(buffer.size.toLong(), offer.size - filePos).toInt()
                     val read = input.read(buffer, 0, toRead)
                     if (read == -1) break
-                    fos.write(buffer, 0, read)
-                    received += read
+                    streamPos += read
 
-                    output.write(ByteBuffer.allocate(4).putInt((received and 0xFFFFFFFF).toInt()).array())
+                    if (toDiscard > 0) {
+                        // FIX IRC-DCC3: il bot e' ripartito da zero ma questi byte li
+                        // abbiamo gia': si buttano via (ACKando il flusso del bot).
+                        val discardNow = minOf(toDiscard, read.toLong()).toInt()
+                        toDiscard -= discardNow
+                        output.write(ByteBuffer.allocate(4).putInt((streamPos and 0xFFFFFFFF).toInt()).array())
+                        output.flush()
+                        continue
+                    }
+
+                    fos.write(buffer, 0, read)
+                    filePos += read
+
+                    // ACK DCC: posizione raggiunta nel flusso del bot
+                    output.write(ByteBuffer.allocate(4).putInt((streamPos and 0xFFFFFFFF).toInt()).array())
                     output.flush()
 
                     val now = System.currentTimeMillis()
                     if (now - lastTime >= 1000) {
                         fos.fd.sync()
-                        val speed = (received - lastBytes) * 1000 / (now - lastTime)
-                        events.tryEmit(Event.DownloadProgress(safeName, partFile, received, offer.size, speed))
+                        val speed = (filePos - lastBytes) * 1000 / (now - lastTime)
+                        // FIX IRC-DCC5: velocita' reale misurata sul socket
+                        updateDccTransfer(transferId) {
+                            it.copy(
+                                receivedBytes = filePos,
+                                speedKbps = speed / 1024,
+                                statusText = "In download da ${offer.botNick}"
+                            )
+                        }
+                        events.tryEmit(Event.DownloadProgress(safeName, partFile, filePos, offer.size, speed))
                         lastTime = now
-                        lastBytes = received
+                        lastBytes = filePos
                     }
                 }
             }
 
-            if (received >= offer.size) {
+            if (filePos >= offer.size) {
                 if (finalFile.exists()) finalFile.delete()
                 val moved = partFile.renameTo(finalFile)
                 val targetFile = if (moved) finalFile else partFile
-                // FIX NOTIFY-1: notifica visiva+audio anche per il download DCC IRC.
+                updateDccTransfer(transferId) {
+                    it.copy(
+                        receivedBytes = filePos,
+                        completed = true,
+                        paused = false,
+                        speedKbps = 0L,
+                        finalFile = targetFile,
+                        statusText = "Completato"
+                    )
+                }
                 com.ultimatemule.app.ed2k.DownloadNotifier.onCompleted(safeName, "mIRC XDCC")
                 events.tryEmit(Event.DownloadComplete(targetFile))
+                resumeRequests.remove(transferId)
+                pendingResumeOffers.remove(transferId)
             } else {
-                events.tryEmit(Event.DownloadFailed(safeName, "Interrotto a $received/${offer.size} byte"))
+                updateDccTransfer(transferId) {
+                    it.copy(error = "Interrotto a $filePos/${offer.size} byte", statusText = "Interrotto: premi RIPRENDI")
+                }
+                events.tryEmit(Event.DownloadFailed(safeName, "Interrotto a $filePos/${offer.size} byte"))
             }
         } catch (e: Exception) {
-            events.tryEmit(Event.DownloadFailed(safeName, e.message ?: "Errore socket DCC"))
+            if (dccPausedIds.contains(transferId)) {
+                updateDccTransfer(transferId) {
+                    it.copy(paused = true, speedKbps = 0L, statusText = "In pausa (conservati ${it.receivedBytes} byte)")
+                }
+            } else {
+                updateDccTransfer(transferId) {
+                    it.copy(error = e.message ?: "Errore socket DCC", statusText = "Errore: premi RIPRENDI")
+                }
+                events.tryEmit(Event.DownloadFailed(safeName, e.message ?: "Errore socket DCC"))
+            }
         } finally {
             try { dccSocket?.close() } catch (_: Exception) {}
+            dccSockets.remove(transferId)
         }
     }
 
