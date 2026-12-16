@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import com.ultimatemule.app.MainActivity
 import com.ultimatemule.app.streaming.TorrentStreamState
 
