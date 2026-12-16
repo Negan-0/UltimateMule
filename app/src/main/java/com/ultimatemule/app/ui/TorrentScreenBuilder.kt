@@ -6,10 +6,13 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import com.ultimatemule.app.MainActivity
 import com.ultimatemule.app.streaming.TorrentStreamState
 
+/**
+ * Scheda Torrent con PAUSA / RIPRENDI / ANTEPRIMA per il download in corso
+ * (come eMule e mIRC): i tre motori hanno ora le stesse caratteristiche.
+ */
 object TorrentScreenBuilder {
 
     lateinit var torrentStatusText: TextView
@@ -72,6 +75,31 @@ object TorrentScreenBuilder {
                 orientation = LinearLayout.VERTICAL
             }
 
+            // FIX TORRENT-PAUSA-1: pulsanti PAUSA <-> RIPRENDI per il download
+            // corrente (i pezzi scaricati restano: si prosegue dal punto esatto)
+            val pauseResumeRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "PAUSA DOWNLOAD", "#374151", 1f) {
+                activity.torrentEngine.pauseCurrentTorrent()
+                Toast.makeText(activity, "Download in pausa: i pezzi restano sul disco", Toast.LENGTH_SHORT).show()
+                // il ridisegno avviene al prossimo stato del motore
+            })
+            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "RIPRENDI", "#16A34A", 1f) {
+                activity.torrentEngine.resumeCurrentTorrent()
+                Toast.makeText(activity, "Download ripreso dal punto esatto", Toast.LENGTH_SHORT).show()
+            })
+            // FIX ANTEPRIMA-3MOTORI: anteprima del file che cresce
+            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
+                val previewFile = activity.torrentEngine.getCurrentVideoFileForPreview()
+                if (previewFile != null) {
+                    UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, previewFile)
+                } else {
+                    Toast.makeText(activity, "File ancora a 0 byte, attendi qualche secondo.", Toast.LENGTH_SHORT).show()
+                }
+            })
+            statusCard.addView(pauseResumeRow)
+
             val ctrlRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
@@ -105,8 +133,12 @@ object TorrentScreenBuilder {
             is TorrentStreamState.Buffering -> {
                 val title = state.torrentTitle.ifBlank { "Torrent in corso" }
                 torrentProgressBar.progress = state.progressPercent
-                torrentStatusText.text =
-                    "$title\n${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
+                val pausedLabel = if (activity.torrentEngine.isTorrentPausedByUser()) {
+                    "IN PAUSA (premi RIPRENDI: nessun pezzo si riscarica)"
+                } else {
+                    "${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
+                }
+                torrentStatusText.text = "$title\n$pausedLabel"
             }
 
             is TorrentStreamState.Ready -> {
@@ -120,7 +152,7 @@ object TorrentScreenBuilder {
                         "APRI FILE",
                         "#16A34A"
                     ) {
-                        UiComponents.openFullscreenVlcDialog(
+                        UiComponents.openFileDirectly(
                             activity,
                             activity.vlcManager,
                             state.videoFile
