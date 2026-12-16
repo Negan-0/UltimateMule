@@ -73,12 +73,23 @@ class GlobalSearchEngine(private val configDir: File) {
     )
 
     companion object {
+        /**
+         * Siti Torrent di default (tutti VERIFICATI a mano con richiesta reale):
+         *  - knaben.org    : 50 righe/pagina, paginazione /0/{N}/ OK (5 pagine = ~250 risultati);
+         *  - bitsearch.eu  : 40 magnet/pagina (i magnet sono codificati con entita' HTML);
+         *  - therarbg.to   : API RSS con cookie tgok=1, 50 torrent con magnet (l'HTML
+         *                    risponde con la challenge: si usa SOLO l'RSS);
+         *  - tpb.party     : mirror The Pirate Bay, 30 magnet/pagina, paginazione /0/7/{N} OK;
+         *  - kikass.to     : 2000 risultati ma il magnet sta SOLO nella pagina
+         *                    dettaglio di ogni torrent (si aprono i primi 8 in parallelo);
+         * RIMOSSI: 1337xx.to e kikass.to/{query} dal vecchio template (1337xx e'
+         *          dietro Cloudflare "Just a moment..." 403: irraggiungibile).
+         */
         const val DEFAULT_CUSTOM_TORRENT_SITES =
             "https://knaben.org/search/{query}/0/1/seeders\n" +
             "https://bitsearch.eu/search?q={query}\n" +
-            "https://therarbg.to/get-posts/keywords:{query}/\n" +
-            "https://www.1337xx.to/{query}+/1/\n" +
-            "https://kikass.to/{query}/"
+            "https://tpb.party/search/{query}/0/7/0\n" +
+            "https://kikass.to/search/{query}/1/"
 
         private val MAGNET_REGEX = Regex(
             """(magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^"'\s<>]*)""",
@@ -88,7 +99,7 @@ class GlobalSearchEngine(private val configDir: File) {
             """\b([0-9a-fA-F]{40})\b"""
         )
         /** FIX RICERCA-10: pagine knaben lette in parallelo per ogni query. */
-        private const val KNABEN_PAGES = 3
+        private const val KNABEN_PAGES = 5
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -358,14 +369,22 @@ class GlobalSearchEngine(private val configDir: File) {
             .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
             .distinct()
 
-        // FIX RICERCA-10/11: rotte speciali per i due siti piu' ricchi di risultati.
+        // Rotte speciali per i siti con struttura nota (verificati a mano):
+        // knaben (paginazione /0/N/), rarbg (RSS+cookie), tpb.party (mirror TPB
+        // con riga magnet+titolo+size+seed), kikass (magnet SOLO nel dettaglio).
         val knabenTemplates = activeTemplates.filter { it.contains("knaben", ignoreCase = true) }
         val rarbgTemplates = activeTemplates.filter { it.contains("rarbg", ignoreCase = true) }
+        val tpbTemplates = activeTemplates.filter {
+            it.contains("tpb.party", ignoreCase = true) || it.contains("thepiratebay", ignoreCase = true)
+        }
+        val kikassTemplates = activeTemplates.filter { it.contains("kikass", ignoreCase = true) }
         val genericTemplates = activeTemplates.filter {
-            !it.contains("knaben", ignoreCase = true) && !it.contains("rarbg", ignoreCase = true)
+            !it.contains("knaben", ignoreCase = true) && !it.contains("rarbg", ignoreCase = true) &&
+                    !it.contains("tpb.party", ignoreCase = true) && !it.contains("thepiratebay", ignoreCase = true) &&
+                    !it.contains("kikass", ignoreCase = true)
         }
 
-        // A) KNABEN.ORG: 3 pagine in parallelo per variante, parsing per-riga
+        // A) KNABEN.ORG: 5 pagine in parallelo per variante, parsing per-riga
         //    (titolo reale + dimensione + seeders + leechers, come nella tabella del sito).
         val knabenJobs = knabenTemplates.map { template ->
             async { searchKnabenSite(template, variants) }
@@ -373,12 +392,26 @@ class GlobalSearchEngine(private val configDir: File) {
 
         // B) THERARBG: API RSS ufficiale (50 torrent con magnet+seeders+size),
         //    serve il cookie tgok=1 altrimenti risponde con la pagina-challenge.
+        //    (La paginazione dell'RSS e' rotta: la pagina 2 restituisce le stesse
+        //    50 voci, quindi si legge UNA sola volta.)
         val rarbgJobs = rarbgTemplates.map {
             async { searchRarbgRss(variants) }
         }
 
+        // B2) TPB.PARTY: mirror The Pirate Bay: 30 righe con magnet+titolo+
+        //     dimensione+seeders/leechers nella tabella; paginazione /0/7/{N} OK.
+        val tpbJobs = tpbTemplates.map { template ->
+            async { searchTpbSite(template, variants) }
+        }
+
+        // B3) KIKASS.TO: la lista ha titolo/dim/seed ma il magnet sta SOLO nella
+        //     pagina dettaglio: si aprono i primi 8 dettagli IN PARALLELO.
+        val kikassJobs = kikassTemplates.map { template ->
+            async { searchKikassSite(template, variants) }
+        }
+
         // C) Scraper Universale GZIP per tutti gli altri siti Torrent inseriti
-        //    manualmente dall'utente (bitsearch, 1337xx, kikass, custom...).
+        //    manualmente dall'utente (bitsearch, custom...).
         //    FIX RICERCA-12: decodifica entita' HTML + lettura pagina 2.
         val genericJobs = genericTemplates.map { template ->
             async { searchGenericTorrentSite(template, variants) }
@@ -434,6 +467,8 @@ class GlobalSearchEngine(private val configDir: File) {
 
         knabenJobs.forEach { list.addAll(it.await()) }
         rarbgJobs.forEach { list.addAll(it.await()) }
+        tpbJobs.forEach { list.addAll(it.await()) }
+        kikassJobs.forEach { list.addAll(it.await()) }
         genericJobs.forEach { list.addAll(it.await()) }
         list.addAll(dhtJob.await())
         list
@@ -496,8 +531,10 @@ class GlobalSearchEngine(private val configDir: File) {
             val infoHash = magnetMatch.groupValues[2].uppercase()
             if (!seenHashes.add(infoHash)) continue
 
-            // Titolo: il primo attributo title= che non sia un tooltip di sistema
-            val titles = Regex("""title=([A-Za-z0-9\t \-]{5,300})""").findAll(row)
+            // Titolo: il primo attributo title= che non sia un tooltip di sistema.
+            // NB: il primo title= della riga e' vuoto (tooltip): servono i
+            // delimitatori virgoletta espliciti per non fermarsi li'.
+            val titles = Regex("""title=[\x22]([^\x22]{5,300})[\x22]""").findAll(row)
                 .map { it.groupValues[1] }.toList()
             val rowTitle = titles.firstOrNull {
                 !it.startsWith("This torrent") && it != "Copy info hash" && it != "Download with magnet"
@@ -533,6 +570,186 @@ class GlobalSearchEngine(private val configDir: File) {
             )
         }
         return out
+    }
+
+    // -------------------------------------------------------------------------
+    // TPB.PARTY (mirror The Pirate Bay, verificato a mano: 30 magnet/pagina).
+    // Riga della tabella: categoria, titolo, data, dimensione ("1.92&nbsp;GiB"),
+    // seeders, leechers, uploader. Paginazione: /search/{q}/0/7/{N} con N=0,1,2...
+    // -------------------------------------------------------------------------
+    private suspend fun searchTpbSite(template: String, variants: List<String>): List<SearchResult> = coroutineScope {
+        val sub = mutableListOf<SearchResult>()
+        val siteDomain = template.substringAfter("://").substringBefore("/")
+        if (siteDomain.isBlank()) return@coroutineScope sub
+
+        for (q in variants.take(2)) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val pageZeroUrl = template.replace("{query}", encoded)
+
+            // 3 pagine in parallelo (0,1,2): l'URL con N=0 e' gia' quella del template
+            val pageJobs = (0..2).map { page ->
+                async {
+                    if (page == 0) {
+                        try { fetchStringGzip(pageZeroUrl) } catch (_: Exception) { "" }
+                    } else {
+                        // /search/x/0/7/0 -> /search/x/0/7/{page}
+                        val url = pageZeroUrl.replaceFirst(Regex("""/0/7/\d+"""), "/0/7/$page")
+                        if (url == pageZeroUrl) return@async ""
+                        try { fetchStringGzip(url) } catch (_: Exception) { "" }
+                    }
+                }
+            }
+
+            pageJobs.forEach { job ->
+                val html = job.await()
+                if (html.isNotBlank()) {
+                    sub.addAll(parseTpbRows(html, siteDomain, q))
+                }
+            }
+        }
+        sub
+    }
+
+    /** Parsing riga-per-riga della tabella tpb.party: magnet + titolo + dim + seed. */
+    private fun parseTpbRows(html: String, siteDomain: String, query: String): List<SearchResult> {
+        val out = mutableListOf<SearchResult>()
+        val decoded = decodeHtmlEntities(html)
+        val seenHashes = HashSet<String>()
+
+        val rowRegex = Regex(
+            "<tr[^>]*>.*?</tr>",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        for (rowMatch in rowRegex.findAll(decoded)) {
+            val row = rowMatch.value
+            if (!row.contains("urn:btih", ignoreCase = true)) continue
+
+            val magnetMatch = Regex("""href=[\x22](magnet:\?xt=urn:btih:([a-zA-Z0-9]{32,40})[^\x22]*)[\x22]""")
+                .find(row) ?: continue
+            val magnet = magnetMatch.groupValues[1]
+            val infoHash = magnetMatch.groupValues[2].uppercase()
+            if (!seenHashes.add(infoHash)) continue
+
+            // Titolo: testo del link del torrent (non l'href del magnet)
+            val linkTitle = Regex("""<a[^>]+href=[\x22]/torrent/[^>]+>([^<]{5,300})</a>""")
+                .find(row)?.groupValues?.get(1)?.trim()
+                ?: extractNameFromMagnet(magnet).ifBlank { query }
+
+            // Celle: [categoria, titolo, data, size, seeders, leechers, uploader]
+            val cells = Regex("""<td[^>]*>\s*(?:<[^>]+>\s*)*([^<]{1,40})</td>""")
+                .findAll(row).map { it.groupValues[1].trim() }.toList()
+            // la dimensione e' la cella tipo "1.92 GiB"
+            val sizeText = cells.firstOrNull { Regex("""[\d.]+\s*(GiB|MiB|GB|MB|KiB|KB)""").matches(it) } ?: "N/D"
+            val numericCells = cells.filter { it.matches(Regex("""\d+""")) }
+            val seeders = numericCells.getOrNull(0)?.toIntOrNull() ?: 0
+            val sizeBytes = sizeTextToBytes(sizeText)
+
+            val ext = extractExtension(linkTitle, 200)
+            val fullTitle = ensureExtensionInName(linkTitle, ext)
+
+            out.add(
+                SearchResult(
+                    title = fullTitle,
+                    fileExtension = ext,
+                    category = categorizeByExtension(ext),
+                    sizeText = sizeText,
+                    sizeBytes = sizeBytes,
+                    sources = seeders,
+                    completeSourcesPercent = if (seeders > 0) 100 else 40,
+                    network = NetworkType.TORRENT,
+                    providerName = siteDomain,
+                    actionPayload = magnet,
+                    fileHash = infoHash,
+                    inspectionSummary = buildPreDownloadInspection(
+                        fullTitle, ext, sizeBytes, infoHash, seeders, siteDomain
+                    )
+                )
+            )
+        }
+        return out
+    }
+
+    // -------------------------------------------------------------------------
+    // KIKASS.TO (verificato a mano: la LISTA ha ~2000 risultati per query, ma il
+    // magnet sta SOLO nella pagina DETTAGLIO di ogni torrent). Strategia senza
+    // rallentare la ricerca: si prendono i primi 8 link dettaglio (i piu' rilevanti
+    // della lista) e si aprono IN PARALLELO con 8 async: ~1 secondo in piu'.
+    // Dalla lista si tengono titolo + dimensione + seed/leech.
+    // -------------------------------------------------------------------------
+    private suspend fun searchKikassSite(template: String, variants: List<String>): List<SearchResult> = coroutineScope {
+        val sub = mutableListOf<SearchResult>()
+        val siteDomain = template.substringAfter("://").substringBefore("/")
+        if (siteDomain.isBlank()) return@coroutineScope sub
+        val siteBase = "https://$siteDomain"
+
+        for (q in variants.take(1)) {
+            try {
+                val encoded = URLEncoder.encode(q, "UTF-8")
+                val listUrl = template.replace("{query}", encoded)
+                val html = fetchStringGzip(listUrl)
+                if (html.isBlank()) continue
+
+                // Voci della lista: link dettaglio + titolo (il magnet sta nel dettaglio)
+                val entryRegex = Regex(
+                    """<a[^>]+href=[\x22](/[^"]{5,200}-t\d+\.html)[\x22][^>]*class=[\x22]cellMainLink[\x22][^>]*>\s*(.*?)</a>""",
+                    RegexOption.DOT_MATCHES_ALL
+                )
+                val entries = entryRegex.findAll(html).take(8).toList()
+                if (entries.isEmpty()) continue
+
+                // metadati grezzi vicini al titolo: dimensione tipo "1.9 GB"
+                val detailJobs = entries.map { entry ->
+                    async {
+                        try {
+                            val detailUrl = siteBase + entry.groupValues[1]
+                            val detailHtml = fetchStringGzip(detailUrl)
+                            val magnetMatch = Regex(
+                                """href=[\x22](magnet:\?xt=urn:btih:([a-zA-Z0-9]{32,40})[^\x22]*)[\x22]"""
+                            ).find(detailHtml) ?: return@async null
+                            val magnet = magnetMatch.groupValues[1]
+                            val infoHash = magnetMatch.groupValues[2].uppercase()
+                            val rawTitle = Regex("""<[^>]+>""").replace(entry.groupValues[2], "").trim()
+                            Pair(magnet to infoHash, rawTitle)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                }
+
+                // dimensioni dalla pagina lista (nello stesso ordine delle voci)
+                val sizes = Regex("""([\d.]+\s*(?:GB|MB|KiB|MiB|GiB))""")
+                    .findAll(html).map { it.value }.toList()
+
+                detailJobs.forEachIndexed { idx, job ->
+                    val got = job.await() ?: return@forEachIndexed
+                    val (magnetInfo, rawTitle) = got
+                    val (magnet, infoHash) = magnetInfo
+                    val sizeText = sizes.getOrNull(idx) ?: "N/D"
+                    val ext = extractExtension(rawTitle, 200)
+                    val fullTitle = ensureExtensionInName(rawTitle, ext)
+
+                    sub.add(
+                        SearchResult(
+                            title = fullTitle,
+                            fileExtension = ext,
+                            category = categorizeByExtension(ext),
+                            sizeText = sizeText,
+                            sizeBytes = sizeTextToBytes(sizeText),
+                            sources = 50,
+                            completeSourcesPercent = 100,
+                            network = NetworkType.TORRENT,
+                            providerName = siteDomain,
+                            actionPayload = magnet,
+                            fileHash = infoHash,
+                            inspectionSummary = buildPreDownloadInspection(
+                                fullTitle, ext, sizeTextToBytes(sizeText), infoHash, 50, siteDomain
+                            )
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        sub
     }
 
     // -------------------------------------------------------------------------
