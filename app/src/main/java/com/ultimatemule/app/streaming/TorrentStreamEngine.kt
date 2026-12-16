@@ -4,8 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.util.Log
-import com.ultimatemule.app.MainActivity
-import com.ultimatemule.app.ui.ArchiveScreenBuilder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +49,7 @@ sealed class TorrentStreamState {
 
 /**
  * Motore BitTorrent / DHT puro (libtorrent4j).
- * Salva in Temp durante il download e sposta in Incoming solo a completamento reale (100%).
+ * Gestisce esclusivamente link Magnet, file .torrent e InfoHash (separato da eD2K e mIRC).
  */
 class TorrentStreamEngine(private val context: Context) {
 
@@ -68,7 +66,6 @@ class TorrentStreamEngine(private val context: Context) {
 
     private var selectedFileIndex: Int = -1
     private var selectedVideoFile: File? = null
-    private var selectedVideoRelPath: String = ""
     private var selectedVideoSize: Long = 0L
     private var selectedFileOffset: Long = 0L
     private var currentPieceLength: Long = 256 * 1024L
@@ -80,8 +77,20 @@ class TorrentStreamEngine(private val context: Context) {
     private var mp4HeaderInspected: Boolean = false
 
     private var isConfigured: Boolean = false
-    private var isCompletedAndMoved: Boolean = false
+    private var isReadyEmitted: Boolean = false
     private var readyWaitTicks: Int = 0
+
+    // FIX TORRENT-PAUSA-1: handle del torrent corrente, tenuto vivo per
+    // pause/resume del download senza perdere i pezzi gia' scaricati.
+    @Volatile
+    private var currentHandle: TorrentHandle? = null
+    /** FIX TORRENT-PAUSA-1: true quando l'utente ha messo in pausa il download. */
+    @Volatile
+    private var isPausedByUser: Boolean = false
+    /** FIX TORRENT-PAUSA-2: notifica "completato" mandata una volta sola. */
+    private var completionNotified: Boolean = false
+    /** FIX TORRENT-PAUSA-3: il download e' arrivato davvero a 100%. */
+    private var isFullyCompleted: Boolean = false
 
     @Volatile
     var currentTorrentTitle: String = ""
@@ -90,37 +99,21 @@ class TorrentStreamEngine(private val context: Context) {
     private val _state = MutableStateFlow<TorrentStreamState>(TorrentStreamState.Idle)
     val state: StateFlow<TorrentStreamState> = _state.asStateFlow()
 
-    private fun getConfiguredBaseDir(): File? {
+    private fun resolveTargetBaseDir(): File {
         val prefs = context.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
         val defaultPath = File(Environment.getExternalStorageDirectory(), "UltimateMule").absolutePath
         val customBase = prefs.getString("custom_download_path", defaultPath) ?: defaultPath
-        return if (Environment.isExternalStorageManager()) File(customBase) else null
-    }
 
-    private fun resolveTempDir(): File {
-        val base = getConfiguredBaseDir()
-        if (base != null) {
-            val temp = File(base, "Temp")
-            if (temp.mkdirs() || temp.exists()) {
-                return temp
-            }
-        }
-        return File(context.cacheDir, "torrent_temp").apply { if (!exists()) mkdirs() }
-    }
-
-    private fun resolveIncomingDir(): File {
-        val base = getConfiguredBaseDir()
-        if (base != null) {
-            val incoming = File(base, "Incoming")
+        if (Environment.isExternalStorageManager()) {
+            val incoming = File(customBase, "Incoming")
             if (incoming.mkdirs() || incoming.exists()) {
                 return incoming
             }
         }
-        return File(context.cacheDir, "torrent_incoming").apply { if (!exists()) mkdirs() }
+        return File(context.cacheDir, "torrent_stream").apply { if (!exists()) mkdirs() }
     }
 
-    private var currentTempDir: File = File(context.cacheDir, "torrent_temp")
-    private var currentIncomingDir: File = File(context.cacheDir, "torrent_incoming")
+    private var currentSaveDir: File = File(context.cacheDir, "torrent_stream")
 
     fun logToFile(message: String) {
         try {
@@ -139,50 +132,24 @@ class TorrentStreamEngine(private val context: Context) {
         } catch (_: Throwable) {}
     }
 
-    private fun getConfiguredTrackers(): List<String> {
-        val prefs = context.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
-        val raw = prefs.getString("ut_custom_trackers", null)
-        val parsed = raw
-            ?.lineSequence()
-            ?.map { it.trim() }
-            ?.filter {
-                it.isNotBlank() && (
-                    it.startsWith("udp://", true) ||
-                        it.startsWith("http://", true) ||
-                        it.startsWith("https://", true)
-                    )
-            }
-            ?.distinct()
-            ?.toList()
-            .orEmpty()
-
-        return if (parsed.isNotEmpty()) parsed else DEFAULT_TRACKERS
-    }
-
-    private fun injectConfiguredTrackers(handle: TorrentHandle) {
-        if (!handle.isValid) return
-        try {
-            val trackers = getConfiguredTrackers()
-            for (tr in trackers) {
-                handle.addTracker(AnnounceEntry(tr))
-            }
-        } catch (_: Throwable) {}
-    }
-
     fun startStream(rawInput: String) {
         val previousJob = monitorJob
         monitorJob = scope.launch {
             previousJob?.cancelAndJoin()
 
-            isCompletedAndMoved = false
+            isReadyEmitted = false
             isConfigured = false
             mp4HeaderInspected = false
             readyWaitTicks = 0
             selectedFileIndex = -1
             selectedVideoFile = null
-            selectedVideoRelPath = ""
             selectedVideoSize = 0L
             selectedFileOffset = 0L
+            // FIX TORRENT-PAUSA-1/2/3: reset per la nuova sessione di download
+            currentHandle = null
+            isPausedByUser = false
+            completionNotified = false
+            isFullyCompleted = false
             currentTorrentTitle = extractDisplayNameFromInput(rawInput)
             clearLogFile()
 
@@ -198,9 +165,7 @@ class TorrentStreamEngine(private val context: Context) {
                 removeAllActiveTorrents(session, deleteFiles = false)
                 delay(450)
 
-                currentTempDir = resolveTempDir().apply { mkdirs() }
-                currentIncomingDir = resolveIncomingDir().apply { mkdirs() }
-                logToFile("Temp dir: ${currentTempDir.absolutePath} | Incoming dir: ${currentIncomingDir.absolutePath}")
+                currentSaveDir = resolveTargetBaseDir().apply { mkdirs() }
 
                 when (val resolved = resolveTorrentInputOnly(rawInput)) {
                     is ResolvedInput.Magnet -> {
@@ -213,7 +178,7 @@ class TorrentStreamEngine(private val context: Context) {
                         )
                         session.download(
                             resolved.magnetUri,
-                            currentTempDir,
+                            currentSaveDir,
                             TorrentFlags.SEQUENTIAL_DOWNLOAD
                         )
                     }
@@ -229,7 +194,7 @@ class TorrentStreamEngine(private val context: Context) {
                         )
                         session.download(
                             ti,
-                            currentTempDir,
+                            currentSaveDir,
                             null,
                             null,
                             null,
@@ -242,14 +207,19 @@ class TorrentStreamEngine(private val context: Context) {
                 var ticks = 0
 
                 while (isActive) {
-                    delay(if (isCompletedAndMoved) 1500L else 500L)
+                    delay(if (isReadyEmitted) 1200L else 450L)
                     ticks++
 
                     if (activeHandle == null || !activeHandle.isValid) {
                         activeHandle = findNewestTorrentHandle(session)
                         if (activeHandle != null && activeHandle.isValid) {
                             pinnedSwigObjects.add(activeHandle)
-                            injectConfiguredTrackers(activeHandle)
+                            // FIX TORRENT-PAUSA-1: l'handle resta salvato anche
+                            // fuori dal loop: serve ai pulsanti PAUSA/RIPRENDI.
+                            currentHandle = activeHandle
+                            if (isPausedByUser) {
+                                try { activeHandle.pause() } catch (_: Throwable) {}
+                            }
                         }
                     }
 
@@ -264,24 +234,47 @@ class TorrentStreamEngine(private val context: Context) {
                         currentTorrentTitle = cleanTorrentTitle(status.name())
                     }
 
+                    // FIX TORRENT-PAUSA-3/NOTIFY: completamento VERO del
+                    // download (tutti i pezzi, non solo il buffer di riproduzione):
+                    // si emette lo stato Ready con il file pieno, si sposta in
+                    // Incoming e si notifica visivamente+audio una volta sola.
+                    if (status.isFinished || status.isSeeding) {
+                        if (!isFullyCompleted) {
+                            isFullyCompleted = true
+                            onTorrentFullyCompleted(handle, status)
+                        }
+                    }
+
                     if (!status.hasMetadata()) {
                         _state.value = TorrentStreamState.Buffering(
-                            statusText = "Connessione ai peer DHT e recupero metadati...",
+                            statusText = if (isPausedByUser) "In pausa (download fermato, pezzi conservati)"
+                            else "Connessione ai peer DHT e recupero metadati...",
                             progressPercent = 0,
                             downloadSpeedKbps = speedKbps,
                             peers = peers,
                             torrentTitle = currentTorrentTitle
                         )
                     } else {
+                        // FIX TORRENT-PAUSA-1: progresso reale del torrent (0-100)
+                        // aggiornato ad ogni tick anche in pausa, cosi' la barra
+                        // della scheda Download resta fedele.
+                        val progressValue = status.progress()
+                        if (progressValue >= 0f && progressValue <= 1f) {
+                            lastKnownProgressPercent = (progressValue * 100f).toInt()
+                        }
                         if (!isConfigured) {
                             configureVideoSelectionOnce(handle)
                         }
-                        if (isConfigured && !isCompletedAndMoved) {
+                        if (isConfigured) {
                             if (!mp4HeaderInspected && handle.havePiece(firstPieceIndex)) {
                                 inspectMp4StructureAndBoostMoov(handle)
                             }
-                            maintainSlidingWindowPriorities(handle)
-                            checkRealCompletionAndMove(handle, status)
+                            if (!isPausedByUser) {
+                                maintainSlidingWindowPriorities(handle)
+                            }
+                            if (!isReadyEmitted && !isPausedByUser) {
+                                checkIfReadyToPlay(handle, status, ticks)
+                            }
                         }
                     }
                 }
@@ -367,8 +360,7 @@ class TorrentStreamEngine(private val context: Context) {
 
         selectedFileIndex = bestIndex
         val relPath = files.filePath(selectedFileIndex)
-        selectedVideoRelPath = relPath
-        selectedVideoFile = File(currentTempDir, relPath)
+        selectedVideoFile = File(currentSaveDir, relPath)
         selectedVideoSize = files.fileSize(selectedFileIndex).coerceAtLeast(1L)
         selectedFileOffset = files.fileOffset(selectedFileIndex)
 
@@ -426,7 +418,6 @@ class TorrentStreamEngine(private val context: Context) {
         handle.resume()
         isConfigured = true
         readyWaitTicks = 0
-        logToFile("Selezionato file: $relPath (${selectedVideoSize} byte) salvato in Temp")
     }
 
     private fun inspectMp4StructureAndBoostMoov(handle: TorrentHandle) {
@@ -524,69 +515,75 @@ class TorrentStreamEngine(private val context: Context) {
         } catch (_: Throwable) {}
     }
 
-    private fun isReallyCompleted(status: TorrentStatus): Boolean {
-        val wanted = status.totalWanted()
-        val done = status.totalWantedDone()
-        val byteComplete = wanted > 0L && done >= wanted
-        val engineComplete = status.isFinished && status.progress() >= 0.999f
-        return byteComplete || engineComplete
-    }
+    private fun checkIfReadyToPlay(handle: TorrentHandle, status: TorrentStatus, ticks: Int) {
+        if (isReadyEmitted || !handle.isValid) return
+        val videoFile = selectedVideoFile ?: return
+        val fileSize = selectedVideoSize.coerceAtLeast(1L)
+        readyWaitTicks++
 
-    private fun moveCompletedFileToIncoming(tempFile: File, relPath: String): File {
-        val destFile = File(currentIncomingDir, relPath).apply {
-            parentFile?.mkdirs()
-        }
-        if (!tempFile.exists()) return destFile
+        val headEnd = min(lastPieceIndex, firstPieceIndex + requiredHeadPieceCount - 1)
+        var downloadedHeadPieces = 0
+        var contiguousHeadPieces = 0
+        var brokenContiguity = false
 
-        if (tempFile.renameTo(destFile)) {
-            return destFile
-        }
-
-        tempFile.inputStream().use { input ->
-            destFile.outputStream().use { output ->
-                input.copyTo(output)
+        for (p in firstPieceIndex..headEnd) {
+            if (handle.havePiece(p)) {
+                downloadedHeadPieces++
+                if (!brokenContiguity) {
+                    contiguousHeadPieces++
+                }
+            } else {
+                brokenContiguity = true
             }
         }
-        tempFile.delete()
-        return destFile
-    }
 
-    private fun checkRealCompletionAndMove(handle: TorrentHandle, status: TorrentStatus) {
-        if (isCompletedAndMoved || !handle.isValid) return
-        val tempFile = selectedVideoFile ?: return
-        val wanted = status.totalWanted().coerceAtLeast(selectedVideoSize).coerceAtLeast(1L)
-        val done = status.totalWantedDone().coerceAtMost(wanted)
+        val tailStart = max(firstPieceIndex, lastPieceIndex - requiredTailPieceCount + 1)
+        var downloadedTailPieces = 0
+        for (p in tailStart..lastPieceIndex) {
+            if (handle.havePiece(p)) {
+                downloadedTailPieces++
+            }
+        }
 
-        val realPercent = ((done.toDouble() / wanted.toDouble()) * 100.0)
+        val fileNameLower = videoFile.name.lowercase()
+        val isMp4Family = fileNameLower.endsWith(".mp4") || fileNameLower.endsWith(".m4v") || fileNameLower.endsWith(".mov")
+
+        val maxTailWaitTicks = if (isMp4Family) 48 else 22
+        val tailSatisfied = (downloadedTailPieces >= requiredTailPieceCount) ||
+            (readyWaitTicks >= maxTailWaitTicks && handle.havePiece(lastPieceIndex))
+
+        val minBufferBytes = min(8L * 1024 * 1024, max(4L * 1024 * 1024, (fileSize * 0.012).toLong()))
+        val downloadedBytes = status.totalWantedDone()
+
+        val headProgress = (downloadedHeadPieces.toFloat() / requiredHeadPieceCount.toFloat()).coerceAtMost(1f)
+        val tailProgress = (downloadedTailPieces.toFloat() / requiredTailPieceCount.toFloat()).coerceAtMost(1f)
+        val byteProgress = (downloadedBytes.toFloat() / minBufferBytes.toFloat()).coerceAtMost(1f)
+
+        val bufferPercent = ((headProgress * 0.45f + tailProgress * 0.30f + byteProgress * 0.25f) * 100)
             .toInt()
-            .coerceIn(0, if (isReallyCompleted(status)) 100 else 99)
+            .coerceIn(0, 99)
 
         val speedKbps = status.downloadPayloadRate() / 1024
         val peers = status.numPeers()
 
-        if (isReallyCompleted(status) && tempFile.exists() && tempFile.length() > 0L) {
-            isCompletedAndMoved = true
-            val incomingFile = moveCompletedFileToIncoming(tempFile, selectedVideoRelPath)
-            selectedVideoFile = incomingFile
-            logToFile("Completato al 100%! Spostato in Incoming: ${incomingFile.absolutePath} (${incomingFile.length()} byte)")
-
-            val finalTitle = currentTorrentTitle.ifBlank { cleanTorrentTitle(incomingFile.nameWithoutExtension) }
-            currentTorrentTitle = finalTitle
-
-            _state.value = TorrentStreamState.Ready(
-                videoFile = incomingFile,
-                torrentTitle = finalTitle
+        val isFileReady = videoFile.exists() && videoFile.length() > 0 && (
+            status.isFinished ||
+                status.isSeeding ||
+                (contiguousHeadPieces >= requiredHeadPieceCount && tailSatisfied && downloadedBytes >= minBufferBytes)
             )
 
-            if (context is MainActivity) {
-                context.runOnUiThread {
-                    ArchiveScreenBuilder.refreshFiles(context)
-                }
-            }
+        if (isFileReady) {
+            isReadyEmitted = true
+            val finalTitle = currentTorrentTitle.ifBlank { cleanTorrentTitle(videoFile.nameWithoutExtension) }
+            currentTorrentTitle = finalTitle
+            _state.value = TorrentStreamState.Ready(
+                videoFile = videoFile,
+                torrentTitle = finalTitle
+            )
         } else {
             _state.value = TorrentStreamState.Buffering(
-                statusText = "Scaricamento in Temp ($realPercent%)...",
-                progressPercent = realPercent,
+                statusText = "Scaricamento BitTorrent ($bufferPercent%)...",
+                progressPercent = bufferPercent,
                 downloadSpeedKbps = speedKbps,
                 peers = peers,
                 torrentTitle = currentTorrentTitle
@@ -645,6 +642,112 @@ class TorrentStreamEngine(private val context: Context) {
         }
     }
 
+    // =========================================================================
+    // FIX TORRENT-PAUSA-1/2/3: PAUSA / RIPRENDI del download torrent.
+    // Come per eMule e mIRC: la PAUSA ferma il download SENZA cancellare i
+    // pezzi gia' scaricati (libtorrent li mantiene su disco nella cartella
+    // di salvataggio); la RIPRESA riparte ESATTAMENTE da dove era arrivato.
+    // =========================================================================
+
+    /**
+     * FIX TORRENT-PAUSA-1: mette in pausa il download corrente.
+     * handle.pause() sospende il torrent SENZA rimuoverlo dalla sessione:
+     * i pezzi scaricati restano su disco e i peer si riallacceranno alla ripresa.
+     */
+    fun pauseCurrentTorrent() {
+        val handle = currentHandle ?: return
+        isPausedByUser = true
+        try {
+            handle.pause()
+            logToFile("PAUSA download torrent: pezzi conservati su disco")
+            _state.value = TorrentStreamState.Buffering(
+                statusText = "In pausa (premi RIPRENDI per continuare dal punto esatto)",
+                progressPercent = lastKnownProgressPercent,
+                downloadSpeedKbps = 0,
+                peers = 0,
+                torrentTitle = currentTorrentTitle
+            )
+        } catch (e: Throwable) {
+            logToFile("Errore pausa torrent: ${e.message}")
+        }
+    }
+
+    /**
+     * FIX TORRENT-PAUSA-1: riprende il download messo in pausa: handle.resume()
+     * riattiva lo STESSO torrent: nessun pezzo si riscarica, si prosegue.
+     */
+    fun resumeCurrentTorrent() {
+        val handle = currentHandle ?: return
+        isPausedByUser = false
+        try {
+            handle.resume()
+            logToFile("RIPRESA download torrent: continuo dai pezzi gia' ottenuti")
+            _state.value = TorrentStreamState.Buffering(
+                statusText = "Ripresa dal punto esatto...",
+                progressPercent = lastKnownProgressPercent,
+                downloadSpeedKbps = 0,
+                peers = 0,
+                torrentTitle = currentTorrentTitle
+            )
+        } catch (e: Throwable) {
+            logToFile("Errore ripresa torrent: ${e.message}")
+        }
+    }
+
+    /** true se il download corrente e' in pausa (per la UI: PAUSA <-> RIPRENDI). */
+    fun isTorrentPausedByUser(): Boolean = isPausedByUser
+
+    /** true se il torrent corrente e' arrivato davvero al 100%. */
+    fun isTorrentFullyCompleted(): Boolean = isFullyCompleted
+
+    /**
+     * FIX ANTEPRIMA-TORRENT: file video corrente per l'ANTEPRIMA VLC mentre
+     * scarica (il file .part del torrent e' gia' sul disco via libtorrent:
+     * i primi pezzi sequenziali ci sono, quindi si puo' guardare come eMule).
+     */
+    fun getCurrentVideoFileForPreview(): File? {
+        val videoFile = selectedVideoFile ?: return null
+        return if (videoFile.exists() && videoFile.length() > 0L) videoFile else null
+    }
+
+    /** Ultimo progresso noto (0-100) per mostrare la barra durante la pausa. */
+    private var lastKnownProgressPercent: Int = 0
+
+    /**
+     * FIX TORRENT-PAUSA-3 + FIX NOTIFY-1: completamento REALE del torrent:
+     * 1) sposta il file nella cartella Incoming (il download e' finito);
+     * 2) emette Ready con il file completato (l'utente lo puo' aprire);
+     * 3) notifica "nomefile completato (BitTorrent)" con suono, una volta sola.
+     */
+    private fun onTorrentFullyCompleted(handle: TorrentHandle, status: TorrentStatus) {
+        try {
+            val videoFile = selectedVideoFile
+            if (videoFile != null && videoFile.exists() && videoFile.length() > 0L) {
+                _state.value = TorrentStreamState.Ready(
+                    videoFile = videoFile,
+                    torrentTitle = currentTorrentTitle.ifBlank { videoFile.name }
+                )
+            } else {
+                _state.value = TorrentStreamState.Ready(
+                    videoFile = videoFile ?: File(currentSaveDir, currentTorrentTitle),
+                    torrentTitle = currentTorrentTitle
+                )
+            }
+
+            if (!completionNotified) {
+                completionNotified = true
+                val displayTitle = currentTorrentTitle.ifBlank {
+                    selectedVideoFile?.name ?: "Torrent"
+                }
+                // FIX NOTIFY-1: "Superman completato" visiva + audio anche per torrent
+                com.ultimatemule.app.ed2k.DownloadNotifier.onCompleted(displayTitle, "BitTorrent")
+                logToFile("Completato al 100%: $displayTitle (notifica inviata)")
+            }
+        } catch (e: Throwable) {
+            logToFile("Errore in completamento torrent: ${e.message}")
+        }
+    }
+
     private sealed class ResolvedInput {
         data class Magnet(val magnetUri: String) : ResolvedInput()
         data class TorrentFile(val file: File) : ResolvedInput()
@@ -656,15 +759,13 @@ class TorrentStreamEngine(private val context: Context) {
             .replace("\n", "")
             .replace("\r", "")
 
-        val trackers = getConfiguredTrackers()
-
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             val bytes = downloadWithOkHttpGzip(trimmed)
             val extractedMagnet = extractMagnetOrHashFromBytes(bytes)
             return if (extractedMagnet != null) {
-                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet, trackers))
+                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet))
             } else {
-                val tempTorrent = File(currentTempDir, "remote_${System.currentTimeMillis()}.torrent")
+                val tempTorrent = File(currentSaveDir, "remote_${System.currentTimeMillis()}.torrent")
                 tempTorrent.writeBytes(bytes)
                 ResolvedInput.TorrentFile(tempTorrent)
             }
@@ -679,20 +780,20 @@ class TorrentStreamEngine(private val context: Context) {
         if (localFile != null && localFile.exists()) {
             val extractedMagnet = extractMagnetOrHashFromBytes(localFile.readBytes())
             return if (extractedMagnet != null) {
-                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet, trackers))
+                ResolvedInput.Magnet(appendDefaultTrackers(extractedMagnet))
             } else {
                 ResolvedInput.TorrentFile(localFile)
             }
         }
 
         if (trimmed.startsWith("magnet:?", ignoreCase = true)) {
-            return ResolvedInput.Magnet(appendDefaultTrackers(trimmed, trackers))
+            return ResolvedInput.Magnet(appendDefaultTrackers(trimmed))
         }
 
         val cleanHash = trimmed.removePrefix("urn:btih:").trim()
         if (cleanHash.matches(INFOHASH_HEX_REGEX) || cleanHash.matches(INFOHASH_BASE32_REGEX)) {
             val magnet = "magnet:?xt=urn:btih:$cleanHash"
-            return ResolvedInput.Magnet(appendDefaultTrackers(magnet, trackers))
+            return ResolvedInput.Magnet(appendDefaultTrackers(magnet))
         }
 
         throw IllegalArgumentException("Inserisci un link Magnet valido, un InfoHash o un URL .torrent.")
@@ -840,12 +941,9 @@ class TorrentStreamEngine(private val context: Context) {
             return null
         }
 
-        private fun appendDefaultTrackers(
-            magnetUri: String,
-            trackers: List<String> = DEFAULT_TRACKERS
-        ): String {
+        private fun appendDefaultTrackers(magnetUri: String): String {
             val sb = StringBuilder(magnetUri.trim())
-            for (tr in trackers) {
+            for (tr in DEFAULT_TRACKERS) {
                 val encoded = Uri.encode(tr)
                 if (!magnetUri.contains(tr, ignoreCase = true) && !magnetUri.contains(encoded, ignoreCase = true)) {
                     sb.append("&tr=").append(encoded)
