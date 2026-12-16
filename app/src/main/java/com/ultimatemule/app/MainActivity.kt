@@ -163,6 +163,7 @@ class MainActivity : Activity() {
 
         observeEd2kEngineState()
         observeTorrentEngineState()
+        observeDccEngineState()
 
         try {
             P2PEngineService.updateNotificationStatus(this, "Servizio P2P pronto")
@@ -206,6 +207,9 @@ class MainActivity : Activity() {
         }
 
         if (index == 4) {
+            // FIX DCC-SCHEDA-1: aprendo la scheda Download si riaggiornano le
+            // righe mIRC (i .part in Temp sopravvivono anche a engine nullo).
+            com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateDccTransfers(this)
             com.ultimatemule.app.ui.FilesVlcScreenBuilder.refreshFiles(this)
         } else if (index == 5) {
             ArchiveScreenBuilder.refreshFiles(this)
@@ -237,6 +241,19 @@ class MainActivity : Activity() {
         mainScope.launch {
             torrentEngine.state.collect { state ->
                 com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateTorrentState(this@MainActivity, state)
+            }
+        }
+    }
+
+    /**
+     * FIX DCC-SCHEDA-1: i download DCC di mIRC finiscono nella scheda Download:
+     * si osserva la StateFlow dell'engine (presente anche a engine nullo per
+     *che e' nel companion object) e si ridisegnano le righe mIRC.
+     */
+    private fun observeDccEngineState() {
+        mainScope.launch {
+            com.ultimatemule.app.irc.IrcXdccEngine.dccTransfers.collect { _ ->
+                com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateDccTransfers(this@MainActivity)
             }
         }
     }
