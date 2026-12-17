@@ -57,6 +57,9 @@ object FilesVlcScreenBuilder {
         lastCompletedCount = -1
         lastDccSignature = ""
         lastTorrentSignature = ""
+        // FIX BOTTONE-3-2-1: anche la firma condivisa di TorrentRowUi si azzera
+        // quando la scheda viene ricostruita (i bottoni si ridisegnano freschi).
+        TorrentRowUi.reset()
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
 
@@ -446,18 +449,23 @@ object FilesVlcScreenBuilder {
             }
 
             is TorrentStreamState.Buffering -> {
+                // FIX MSG-DOPPIO-1: UNA sola riga di stato per file: titolo +
+                // stato; la velocita' e' gia' nella riga infoLabel di TorrentRowUi.
                 val title = state.torrentTitle.ifBlank { "Torrent in corso" }
-                activeDownloadTitleInFiles.text =
-                    "$title\n${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
+                activeDownloadTitleInFiles.text = title
                 activeDownloadProgressInFiles.progress = state.progressPercent
-                updateTorrentRow(activity, title, state.progressPercent, state.downloadSpeedKbps, state.peers)
+                TorrentRowUi.renderActiveRow(activity, activeTorrentPreviewHolder, title)
             }
 
             is TorrentStreamState.Ready -> {
+                // FIX SPARISCE-COMPLETO-1: quando il download e' COMPLETO il file
+                // NON resta in questa scheda: sta in Incoming/ e si apre dalla
+                // scheda Archivio/File. Qui appare SOLO il messaggio finale.
                 val title = state.torrentTitle.ifBlank { state.videoFile.name }
-                activeDownloadTitleInFiles.text = "Pronto: $title"
+                activeDownloadTitleInFiles.text = "Completato: $title (file in Incoming/, scheda File)"
                 activeDownloadProgressInFiles.progress = 100
-                updateTorrentRowCompleted(activity, title, state.videoFile)
+                activeTorrentPreviewHolder.removeAllViews()
+                lastTorrentSignature = "done"
                 refreshFiles(activity)
             }
 
@@ -471,104 +479,12 @@ object FilesVlcScreenBuilder {
         }
     }
 
-    /**
-     * FIX TORRENT-RIGA-1: riga del torrent con PAUSA -> RIPRENDI + ANTEPRIMA,
-     * come le righe eMule e mIRC. Il pulsante cambia testo e colore in base
-     * allo stato: verde RIPRENDI quando e' in pausa, grigio PAUSA quando scarica.
-     */
-    private fun updateTorrentRow(
-        activity: MainActivity,
-        title: String,
-        progressPercent: Int,
-        speedKbps: Int,
-        peers: Int
-    ) {
-        if (!::activeTorrentPreviewHolder.isInitialized) return
-        val isPaused = activity.torrentEngine.isTorrentPausedByUser()
-
-        val signature = "row:$title:$progressPercent:$speedKbps:$peers:$isPaused"
-        if (signature == lastTorrentSignature) return
-        lastTorrentSignature = signature
-
-        activeTorrentPreviewHolder.removeAllViews()
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 8)
-        }
-        row.addView(
-            UiComponents.infoLabel(
-                activity,
-                "$title\n${if (isPaused) "In pausa: i pezzi scaricati restano sul disco" else "In download: $speedKbps KB/s | Peer: $peers"}"
-            )
-        )
-
-        val downloadProgress = ProgressBar(
-            activity,
-            null,
-            android.R.attr.progressBarStyleHorizontal
-        ).apply {
-            max = 100
-            progress = progressPercent
-        }
-        row.addView(downloadProgress)
-
-        val buttons = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        // FIX ANTEPRIMA-3MOTORI: anteprima sul file che cresce (pezzi iniziali
-        // sequenziali gia' presenti: si guarda come con eMule).
-        val previewFile = activity.torrentEngine.getCurrentVideoFileForPreview()
-        if (previewFile != null) {
-            buttons.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
-                UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, previewFile)
-            })
-        }
-
-        if (isPaused) {
-            buttons.addView(UiComponents.compactRowButton(activity, "RIPRENDI", "#16A34A", 1f) {
-                activity.torrentEngine.resumeCurrentTorrent()
-            })
-        } else {
-            buttons.addView(UiComponents.compactRowButton(activity, "PAUSA", "#374151", 1f) {
-                activity.torrentEngine.pauseCurrentTorrent()
-            })
-        }
-
-        row.addView(buttons)
-        activeTorrentPreviewHolder.addView(row)
-    }
-
-    /** Riga del torrent completato: file pronto in Incoming, pulsante APRI. */
-    private fun updateTorrentRowCompleted(activity: MainActivity, title: String, videoFile: File) {
-        if (!::activeTorrentPreviewHolder.isInitialized) return
-        val signature = "done:$title:${videoFile.length()}"
-        if (signature == lastTorrentSignature) return
-        lastTorrentSignature = signature
-
-        activeTorrentPreviewHolder.removeAllViews()
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 8)
-        }
-        val sizeMb = videoFile.length() / (1024 * 1024)
-        row.addView(
-            UiComponents.infoLabel(
-                activity,
-                "$title\nCompletato: file pronto ($sizeMb MB)"
-            )
-        )
-        val buttons = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        buttons.addView(UiComponents.compactRowButton(activity, "APRI FILE", "#16A34A", 1f) {
-            UiComponents.openFileDirectly(activity, activity.vlcManager, videoFile)
-        })
-        row.addView(buttons)
-        activeTorrentPreviewHolder.addView(row)
-    }
+    // FIX BOTTONE-3-2-1/2: le righe torrent (3 bottoni attivo / 2 completato)
+    // sono gestite da TorrentRowUi, condiviso con la scheda Torrent: stessa
+    // gestione in entrambe le schede, come richiesto dall'utente.
 
     fun refreshFiles(activity: MainActivity) {
         ArchiveScreenBuilder.refreshFiles(activity)
     }
 }
+                
