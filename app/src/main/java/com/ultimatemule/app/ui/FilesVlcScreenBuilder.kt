@@ -88,32 +88,13 @@ object FilesVlcScreenBuilder {
                 orientation = LinearLayout.VERTICAL
             }
 
-            val ed2kCtrlRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "PAUSA TUTTI (.PART OK)", "#374151", 1f) {
-                Ed2kKadManager.pauseAllDownloads()
-                refreshFiles(activity)
-            })
-            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "RIPRENDI TUTTI", "#16A34A", 1f) {
-                val base = File(UiComponents.getBaseMulePath(activity))
-                val tempDir = File(base, "Temp").apply { mkdirs() }
-                val incomingDir = File(base, "Incoming").apply { mkdirs() }
-                Ed2kKadManager.transfers.value
-                    .filter { it.paused && !it.completed }
-                    .forEach { activity.ed2kManager.resumeTransfer(it.md4Hash, tempDir, incomingDir) }
-                refreshFiles(activity)
-            })
-            ed2kCtrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA TUTTI", "#991B1B", 1f) {
-                Ed2kKadManager.removeAllTransfers(deletePart = true)
-                lastEd2kSignature = ""
-                activeEd2kPreviewHolder.removeAllViews()
-                refreshFiles(activity)
-            })
+            // FIX BOTTONI-GLOBALI-1: la riga dei 3 bottoni globali (PAUSA TUTTI
+            // grigio / RIPRENDI TUTTI / ELIMINA TUTTI) e' STATI TOLTA come
+            // richiesto dall'utente: i controlli vivono solo sulle singole righe
+            // di download (PAUSA/RIPRENDI/RIMUOVI per ciascun file).
 
             activeEd2kBoxInFiles?.addView(activeEd2kTitleInFiles)
             activeEd2kBoxInFiles?.addView(activeEd2kPreviewHolder)
-            activeEd2kBoxInFiles?.addView(ed2kCtrlRow)
             addView(activeEd2kBoxInFiles)
 
             // --- BOX 2: MOTORE mIRC XDCC (FIX DCC-SCHEDA-1) ---
@@ -458,14 +439,16 @@ object FilesVlcScreenBuilder {
             }
 
             is TorrentStreamState.Ready -> {
-                // FIX SPARISCE-COMPLETO-1: quando il download e' COMPLETO il file
-                // NON resta in questa scheda: sta in Incoming/ e si apre dalla
-                // scheda Archivio/File. Qui appare SOLO il messaggio finale.
-                val title = state.torrentTitle.ifBlank { state.videoFile.name }
-                activeDownloadTitleInFiles.text = "Completato: $title (file in Incoming/, scheda File)"
-                activeDownloadProgressInFiles.progress = 100
-                activeTorrentPreviewHolder.removeAllViews()
-                lastTorrentSignature = "done"
+                // FIX SPARISCE-COMPLETO-1 (richiesta utente): a download
+                // COMPLETO non restano tracce nella scheda Download: nessuna
+                // riga, nessuna barra, nessuna scritta "completato". Il file
+                // vive in Incoming/ e si apre dalla scheda File/Archivio.
+                activeDownloadTitleInFiles.text = "Nessun download BitTorrent attivo."
+                activeDownloadProgressInFiles.progress = 0
+                if (lastTorrentSignature.isNotEmpty()) {
+                    lastTorrentSignature = ""
+                    activeTorrentPreviewHolder.removeAllViews()
+                }
                 refreshFiles(activity)
             }
 
@@ -487,4 +470,3 @@ object FilesVlcScreenBuilder {
         ArchiveScreenBuilder.refreshFiles(activity)
     }
 }
-                
