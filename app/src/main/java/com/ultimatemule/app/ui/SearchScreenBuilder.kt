@@ -244,15 +244,19 @@ object SearchScreenBuilder {
                         // Bottone verde: alla pressione parte il download e il
                         // bottone STESSO muta in arancione "DOWNLOAD" (FIX
                         // BOTTONE-RICERCA-1: feedback immediato, senza attendere
-                        // la prossima ricerca).
+                        // la prossima ricerca). FIX IT-1: il lambda di click di
+                        // compactRowButton NON riceve parametri (niente "it"):
+                        // il riferimento al bottone si aggancia DOPO la creazione.
+                        var clickedButton: android.widget.Button? = null
                         val btn = UiComponents.compactRowButton(activity, "SCARICA", "#16A34A", 1f) {
-                            (it as? android.widget.Button)?.let { b ->
+                            clickedButton?.let { b ->
                                 b.text = "DOWNLOAD"
                                 b.setBackgroundColor(Color.parseColor("#F97316"))
                             }
                             FilesVlcScreenBuilder.dispatchDownload(activity, res)
                             activity.selectScreen(4)
                         }
+                        clickedButton = btn
                         btn
                     }
                 }
