@@ -118,11 +118,14 @@ object TorrentScreenBuilder {
             }
 
             is TorrentStreamState.Ready -> {
-                val title = state.torrentTitle.ifBlank { state.videoFile.name }
-                torrentProgressBar.progress = 100
-                torrentStatusText.text = "Completato: $title"
-                // FIX BOTTONE-3-2-2: completato -> 2 bottoni: APRI + ELIMINA
-                TorrentRowUi.renderCompletedRow(activity, torrentPreviewContainer, title, state.videoFile)
+                // FIX SPARISCE-COMPLETO-1 (richiesta utente): a download
+                // completato la scheda Torrent NON mostra piu' nulla del file:
+                // i pulsanti appaiono SOLO quando un file e' in download. Il
+                // file completato sta in Incoming/ e si apre dalla scheda
+                // File/Archivio. Qui si torna allo stato "nessun download".
+                torrentStatusText.text = "Nessun download BitTorrent attivo."
+                torrentProgressBar.progress = 0
+                torrentPreviewContainer.removeAllViews()
             }
 
             is TorrentStreamState.Error -> {
