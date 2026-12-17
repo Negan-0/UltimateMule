@@ -23,10 +23,11 @@ import java.util.zip.GZIPInputStream
  * 2) TORRENT  -> Restituisce esclusivamente link magnet:? / .torrent (inclusi siti personalizzati)
  * 3) IRC_XDCC -> Restituisce esclusivamente pacchetti Bot XDCC per il motore mIRC
  *
- * FIX RICERCA-10 (perche' solo ~49 risultati): knaben.org ha MILLENI di risultati
- * (per "mircrew" ne ha 3652 su 15+ pagine da 50) ma prima si scaricava UNA sola
- * pagina e si buttava via tutto con take(35). Ora knaben si legge su 3 PAGINE
- * in parallelo con parsing per-riga (titolo+dimensione+seeders reali).
+ * FIX RICERCA-10/16 (perche' solo ~49 -> ora 300+ risultati): knaben.org ha
+ * MILLENI di risultati (per "mircrew" 3652 su 15+ pagine da 50). Ora knaben si
+ * legge su 8 PAGINE in parallelo e ANCHE gli altri motori paginano: bitsearch
+ * 3 pagine (?page= reale), tpb.party 5 pagine (/0/7/N), kikass 12 dettagli.
+ * Il tetto apibay/DHT resta 100 per query.
  * FIX RICERCA-11 (therarbg): il sito risponde con una pagina-challenge se manca il
  * cookie tgok=1 -> prima contribuiva 0 risultati. Ora si usa la SUA API RSS
  * (therarbg.to/api/rss/search/) che restituisce 50 torrent gia' pronti con
@@ -98,8 +99,14 @@ class GlobalSearchEngine(private val configDir: File) {
         private val BTIH_HEX_REGEX = Regex(
             """\b([0-9a-fA-F]{40})\b"""
         )
-        /** FIX RICERCA-10: pagine knaben lette in parallelo per ogni query. */
-        private const val KNABEN_PAGES = 5
+        /** FIX RICERCA-10/16: pagine knaben lette in parallelo per ogni query. */
+        private const val KNABEN_PAGES = 8
+        /** FIX RICERCA-16: pagine bitsearch.eu (paginazione ?page=N verificata reale). */
+        private const val BITSEARCH_PAGES = 3
+        /** FIX RICERCA-16: pagine tpb.party (30 magnet l'una, /0/7/{N} verificata). */
+        private const val TPB_PAGES = 5
+        /** FIX RICERCA-16: dettagli kikass.to aperti in parallelo per ogni lista. */
+        private const val KIKASS_DETAILS = 12
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -378,10 +385,13 @@ class GlobalSearchEngine(private val configDir: File) {
             it.contains("tpb.party", ignoreCase = true) || it.contains("thepiratebay", ignoreCase = true)
         }
         val kikassTemplates = activeTemplates.filter { it.contains("kikass", ignoreCase = true) }
+        // FIX RICERCA-16: bitsearch ha paginazione ?page= reale (verificata):
+        // si usa lo scraper generico dedicato multipagina.
+        val bitsearchTemplates = activeTemplates.filter { it.contains("bitsearch", ignoreCase = true) }
         val genericTemplates = activeTemplates.filter {
             !it.contains("knaben", ignoreCase = true) && !it.contains("rarbg", ignoreCase = true) &&
                     !it.contains("tpb.party", ignoreCase = true) && !it.contains("thepiratebay", ignoreCase = true) &&
-                    !it.contains("kikass", ignoreCase = true)
+                    !it.contains("kikass", ignoreCase = true) && !it.contains("bitsearch", ignoreCase = true)
         }
 
         // A) KNABEN.ORG: 5 pagine in parallelo per variante, parsing per-riga
@@ -415,6 +425,13 @@ class GlobalSearchEngine(private val configDir: File) {
         //    FIX RICERCA-12: decodifica entita' HTML + lettura pagina 2.
         val genericJobs = genericTemplates.map { template ->
             async { searchGenericTorrentSite(template, variants) }
+        }
+
+        // C2) BITSEARCH: paginazione ?page= verificata REALE (pagina 2 e 3
+        //     danno 20 magnet NUOVI ciascuna): FIX RICERCA-16, 3 pagine
+        //     = 60 risultati invece di 20.
+        val bitsearchJobs = bitsearchTemplates.map { template ->
+            async { searchBitsearchSite(template, variants) }
         }
 
         // D) Indice DHT / ApiBay (Solo per la rete TORRENT, mai mischiato con eD2K!)
@@ -470,6 +487,7 @@ class GlobalSearchEngine(private val configDir: File) {
         tpbJobs.forEach { list.addAll(it.await()) }
         kikassJobs.forEach { list.addAll(it.await()) }
         genericJobs.forEach { list.addAll(it.await()) }
+        bitsearchJobs.forEach { list.addAll(it.await()) }
         list.addAll(dhtJob.await())
         list
     }
@@ -586,8 +604,8 @@ class GlobalSearchEngine(private val configDir: File) {
             val encoded = URLEncoder.encode(q, "UTF-8")
             val pageZeroUrl = template.replace("{query}", encoded)
 
-            // 3 pagine in parallelo (0,1,2): l'URL con N=0 e' gia' quella del template
-            val pageJobs = (0..2).map { page ->
+            // FIX RICERCA-16: 5 pagine in parallelo (0,1,2,3,4): 150 magnet
+            val pageJobs = (0 until TPB_PAGES).map { page ->
                 async {
                     if (page == 0) {
                         try { fetchStringGzip(pageZeroUrl) } catch (_: Exception) { "" }
@@ -670,10 +688,54 @@ class GlobalSearchEngine(private val configDir: File) {
     }
 
     // -------------------------------------------------------------------------
+    // BITSEARCH (FIX RICERCA-16): paginazione ?page= VERIFICATA reale (pagina 2
+    // e 3 danno 20 magnet NUOVI ciascuna, 0 overlap con la 1). I magnet sono
+    // codificati con entita' HTML ("&#x3D;"): serve la decodifica (FIX
+    // RICERCA-12). 3 pagine in parallelo = 60 risultati invece di 20.
+    // -------------------------------------------------------------------------
+    private suspend fun searchBitsearchSite(template: String, variants: List<String>): List<SearchResult> = coroutineScope {
+        val sub = mutableListOf<SearchResult>()
+        val siteDomain = template.substringAfter("://").substringBefore("/")
+
+        for (q in variants.take(2)) {
+            val encoded = URLEncoder.encode(q, "UTF-8")
+            val baseUrl = when {
+                template.contains("{query}") -> template.replace("{query}", encoded)
+                template.contains("?") -> "$template$encoded"
+                else -> "${template.trimEnd('/')}/search?q=$encoded"
+            }
+
+            val pageJobs = (1..BITSEARCH_PAGES).map { page ->
+                async {
+                    if (page == 1) {
+                        try { fetchStringGzip(baseUrl) } catch (_: Exception) { "" }
+                    } else {
+                        // /search?q=x -> /search?q=x&page=N
+                        val url = if (baseUrl.contains("page=")) {
+                            baseUrl.replace(Regex("""page=\d+"""), "page=$page")
+                        } else {
+                            baseUrl + (if (baseUrl.contains("?")) "&page=$page" else "?page=$page")
+                        }
+                        try { fetchStringGzip(url) } catch (_: Exception) { "" }
+                    }
+                }
+            }
+
+            pageJobs.forEach { job ->
+                val html = job.await()
+                if (html.isNotBlank()) {
+                    sub.addAll(extractMagnetsFromPage(html, siteDomain, q))
+                }
+            }
+        }
+        sub
+    }
+
+    // -------------------------------------------------------------------------
     // KIKASS.TO (verificato a mano: la LISTA ha ~2000 risultati per query, ma il
     // magnet sta SOLO nella pagina DETTAGLIO di ogni torrent). Strategia senza
-    // rallentare la ricerca: si prendono i primi 8 link dettaglio (i piu' rilevanti
-    // della lista) e si aprono IN PARALLELO con 8 async: ~1 secondo in piu'.
+    // rallentare la ricerca: si prendono i primi 12 link dettaglio (i piu'
+    // rilevanti della lista) e si aprono IN PARALLELO con 12 async.
     // Dalla lista si tengono titolo + dimensione + seed/leech.
     // -------------------------------------------------------------------------
     private suspend fun searchKikassSite(template: String, variants: List<String>): List<SearchResult> = coroutineScope {
@@ -694,7 +756,7 @@ class GlobalSearchEngine(private val configDir: File) {
                     """<a[^>]+href=[\x22](/[^"]{5,200}-t\d+\.html)[\x22][^>]*class=[\x22]cellMainLink[\x22][^>]*>\s*(.*?)</a>""",
                     RegexOption.DOT_MATCHES_ALL
                 )
-                val entries = entryRegex.findAll(html).take(8).toList()
+                val entries = entryRegex.findAll(html).take(KIKASS_DETAILS).toList()
                 if (entries.isEmpty()) continue
 
                 // metadati grezzi vicini al titolo: dimensione tipo "1.9 GB"
@@ -1137,3 +1199,5 @@ class GlobalSearchEngine(private val configDir: File) {
         else String.format("%.1f MB", mb)
     }
 }
+    
+       
