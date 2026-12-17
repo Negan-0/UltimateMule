@@ -48,7 +48,7 @@ object SearchScreenBuilder {
             orientation = LinearLayout.VERTICAL
 
             addView(UiComponents.sectionTitle(activity, "Ricerca Globale (eMule eD2K/KAD, Siti Torrent & mIRC XDCC)"))
-            addView(UiComponents.infoLabel(activity, "I 3 motori lavorano separatamente. Il bottone verde SCARICA; durante il download diventa arancione IN DOWNLOAD e alla fine blu COMPLETATO: cosi' non scarichi due volte lo stesso file."))
+            addView(UiComponents.infoLabel(activity, "I 3 motori lavorano separatamente. Il bottone verde SCARICA; durante il download diventa arancione DOWNLOAD e alla fine blu COMPLETATO: cosi' non scarichi due volte lo stesso file."))
 
             val searchInput = UiComponents.styledEditText(activity, "").apply {
                 hint = "Es. The Boys, film 1080p, mp3..."
@@ -232,30 +232,29 @@ object SearchScreenBuilder {
                 val state = resolveDownloadState(activity, res, incomingNames, tempPartNames)
 
                 val downloadButton = when (state) {
-                    DownloadState.COMPLETED -> UiComponents.compactRowButton(activity, "COMPLETATO", "#2563EB", 1f) {
+                    DownloadState.COMPLETED -> UiComponents.compactRowButton(activity, "COMPLETATO", "#1D4ED8", 1f) {
                         // Gia' scaricato: si apre/controlla, non si riscarica.
                         openCompletedFile(activity, res)
                     }
-                    DownloadState.IN_DOWNLOAD -> UiComponents.compactRowButton(activity, "IN DOWNLOAD", "#F97316", 1f) {
+                    DownloadState.IN_DOWNLOAD -> UiComponents.compactRowButton(activity, "DOWNLOAD", "#F97316", 1f) {
                         // In corso o .part presente: si va alla scheda Download.
                         activity.selectScreen(4)
                     }
                     DownloadState.NOT_DOWNLOADED -> {
-                        // Bottone verde: alla pressione SCARICA e il bottone stesso
-                        // (preso dopo la creazione) diventa arancione "IN DOWNLOAD".
-                        UiComponents.compactRowButton(activity, "SCARICA ($netTag)", "#16A34A", 1f) {
+                        // Bottone verde: alla pressione parte il download e il
+                        // bottone STESSO muta in arancione "DOWNLOAD" (FIX
+                        // BOTTONE-RICERCA-1: feedback immediato, senza attendere
+                        // la prossima ricerca).
+                        val btn = UiComponents.compactRowButton(activity, "SCARICA", "#16A34A", 1f) {
+                            (it as? android.widget.Button)?.let { b ->
+                                b.text = "DOWNLOAD"
+                                b.setBackgroundColor(Color.parseColor("#F97316"))
+                            }
                             FilesVlcScreenBuilder.dispatchDownload(activity, res)
                             activity.selectScreen(4)
                         }
+                        btn
                     }
-                }
-                // FIX STATO-RICERCA-1: il bottone non verde cambia subito aspetto:
-                if (state == DownloadState.IN_DOWNLOAD) {
-                    downloadButton as android.widget.Button
-                    downloadButton.setBackgroundColor(Color.parseColor("#F97316"))
-                } else if (state == DownloadState.COMPLETED) {
-                    downloadButton as android.widget.Button
-                    downloadButton.setBackgroundColor(Color.parseColor("#2563EB"))
                 }
                 downloadButton.isClickable = true
 
@@ -265,8 +264,14 @@ object SearchScreenBuilder {
                     android.app.AlertDialog.Builder(activity)
                         .setTitle("Ispezione [${res.fileExtension}]")
                         .setMessage(res.inspectionSummary)
-                        .setPositiveButton("SCARICA CON ${netTag.uppercase()}") { _, _ ->
+                        .setPositiveButton("SCARICA CON ${netTag.uppercase()}") { dlg, _ ->
                             if (resolveDownloadState(activity, res, incomingNames, tempPartNames) == DownloadState.NOT_DOWNLOADED) {
+                                // FIX BOTTONE-RICERCA-1: anche dall'ispezione il
+                                // bottone principale della card muta aspetto.
+                                (downloadButton as? android.widget.Button)?.let { b ->
+                                    b.text = "DOWNLOAD"
+                                    b.setBackgroundColor(Color.parseColor("#F97316"))
+                                }
                                 FilesVlcScreenBuilder.dispatchDownload(activity, res)
                                 activity.selectScreen(4)
                             } else {
