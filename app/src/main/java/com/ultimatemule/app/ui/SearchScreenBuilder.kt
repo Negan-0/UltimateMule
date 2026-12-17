@@ -299,22 +299,53 @@ object SearchScreenBuilder {
     // FIX STATO-RICERCA-1/2/3: risoluzione dello stato per ogni risultato.
     // =========================================================================
 
-    /** Nomi file (minuscoli, senza estensione) presenti in una sotto-cartella. */
+    /**
+     * Nomi file (chiavi NORMALIZZATE: minuscolo, senza punti/underscore/spazi,
+     * senza estensione) presenti in una sotto-cartella, anche nelle
+     * sotto-cartelle (torrent multi-file: "NomeTorrent/video.mkv").
+     */
     private fun scanDirNames(activity: MainActivity, subFolder: String): MutableSet<String> {
         val names = mutableSetOf<String>()
         try {
             val base = File(UiComponents.getBaseMulePath(activity))
             val dir = File(base, subFolder)
             if (dir.exists()) {
-                dir.listFiles()?.forEach { f ->
+                // FIX VISUAL-INCOMING-1: scansione RICORSIVA (walkTopDown) e
+                // chiave normalizzata: "The.Boys.2024.mkv", "The_Boys_2024.mkv"
+                // e "The Boys 2024.mkv" producono tutti "theboys2024", cosi'
+                // il confronto col titolo della ricerca non fallisce piu' per
+                // punteggiatura diversa (era la causa per cui la Ricerca non
+                // "vedeva" i file di Incoming).
+                dir.walkTopDown().forEach { f ->
                     if (f.isFile) {
-                        // "NomeFile.part" -> "nomefile" ; "NomeFile" -> "nomefile"
-                        names.add(f.name.lowercase().removeSuffix(".part").substringBeforeLast('.'))
+                        names.add(normalizeFileKey(f.name))
                     }
                 }
             }
         } catch (_: Exception) {}
         return names
+    }
+
+    /** Chiave normalizzata di un nome/titolo: "The.Boys S01" -> "theboyss01". */
+    private fun normalizeFileKey(rawName: String): String {
+        return rawName.lowercase()
+            .removeSuffix(".part")
+            .substringBeforeLast('.')
+            .replace(".", "")
+            .replace("_", "")
+            .replace(" ", "")
+            .trim()
+    }
+
+    /**
+     * Confronto tollerante fra due chiavi normalizzate: uguaglianza esatta,
+     * oppure contenimento (una contiene l'altra) SOLO se entrambe lunghe >= 10
+     * cosi' i titoli brevi non danno falsi positivi.
+     */
+    private fun keysMatch(a: String, b: String): Boolean {
+        if (a.isBlank() || b.isBlank()) return false
+        if (a == b) return true
+        return a.length >= 10 && b.length >= 10 && (a.contains(b) || b.contains(a))
     }
 
     /**
@@ -330,22 +361,24 @@ object SearchScreenBuilder {
         incomingNames: Set<String>,
         tempPartNames: Set<String>
     ): DownloadState {
-        val baseKey = res.title.lowercase().substringBeforeLast('.').trim()
+        // FIX VISUAL-INCOMING-1: chiave NORMALIZZATA del risultato (come i nomi
+        // scansionati): "The.Boys.2024" e "the boys 2024" fanno match.
+        val baseKey = normalizeFileKey(res.title)
         if (baseKey.isBlank()) return DownloadState.NOT_DOWNLOADED
 
         // 1) gia' completato: in Incoming c'e' il file
-        if (incomingNames.contains(baseKey)) return DownloadState.COMPLETED
+        if (incomingNames.any { keysMatch(it, baseKey) }) return DownloadState.COMPLETED
 
         // 2) in download: .part in Temp
-        if (tempPartNames.contains(baseKey)) return DownloadState.IN_DOWNLOAD
+        if (tempPartNames.any { keysMatch(it, baseKey) }) return DownloadState.IN_DOWNLOAD
 
         // 3) in download nell'engine eMule in questo momento
         try {
             val active = Ed2kKadManager.transfers.value
-            if (active.any { !it.completed && it.fileName.lowercase().substringBeforeLast('.').trim() == baseKey }) {
+            if (active.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
                 return DownloadState.IN_DOWNLOAD
             }
-            if (active.any { it.completed && it.fileName.lowercase().substringBeforeLast('.').trim() == baseKey }) {
+            if (active.any { it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
                 return DownloadState.COMPLETED
             }
         } catch (_: Exception) {}
@@ -353,10 +386,10 @@ object SearchScreenBuilder {
         // 4) in download DCC / completato DCC (mIRC)
         try {
             val dcc = IrcXdccEngine.dccTransfers.value
-            if (dcc.any { !it.completed && it.fileName.lowercase().substringBeforeLast('.').trim() == baseKey }) {
+            if (dcc.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
                 return DownloadState.IN_DOWNLOAD
             }
-            if (dcc.any { it.completed && it.fileName.lowercase().substringBeforeLast('.').trim() == baseKey }) {
+            if (dcc.any { it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
                 return DownloadState.COMPLETED
             }
         } catch (_: Exception) {}
@@ -382,23 +415,19 @@ object SearchScreenBuilder {
 
     /** Confronto tollerante fra titolo torrent pulito e chiave risultato. */
     private fun titlesMatch(rawTorrentTitle: String, baseKey: String): Boolean {
-        val clean = rawTorrentTitle.lowercase()
-            .replace('.', ' ')
-            .replace('_', ' ')
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val clean = normalizeFileKey(rawTorrentTitle)
         if (clean.isBlank()) return false
-        return clean == baseKey || clean.contains(baseKey) || baseKey.contains(clean)
+        return keysMatch(clean, baseKey)
     }
 
-    /** Apre il file completato relativo al risultato ( Incoming ). */
+    /** Apre il file completato relativo al risultato (in Incoming/, ricerca ricorsiva e chiave normalizzata). */
     private fun openCompletedFile(activity: MainActivity, res: GlobalSearchEngine.SearchResult) {
         try {
             val base = File(UiComponents.getBaseMulePath(activity))
             val incoming = File(base, "Incoming")
-            val wanted = res.title.lowercase().substringBeforeLast('.').trim()
-            val match = incoming.listFiles()?.firstOrNull { f ->
-                f.isFile && f.name.lowercase().removeSuffix(".part").substringBeforeLast('.').trim() == wanted
+            val wanted = normalizeFileKey(res.title)
+            val match = incoming.walkTopDown().firstOrNull { f ->
+                f.isFile && keysMatch(normalizeFileKey(f.name), wanted)
             }
             if (match != null) {
                 UiComponents.openFileDirectly(activity, activity.vlcManager, match)
