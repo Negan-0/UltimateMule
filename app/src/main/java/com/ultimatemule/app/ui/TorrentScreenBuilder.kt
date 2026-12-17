@@ -11,8 +11,14 @@ import com.ultimatemule.app.MainActivity
 import com.ultimatemule.app.streaming.TorrentStreamState
 
 /**
- * Scheda Torrent con PAUSA / RIPRENDI / ANTEPRIMA per il download in corso
- * (come eMule e mIRC): i tre motori hanno ora le stesse caratteristiche.
+ * Scheda Torrent: i bottoni di controllo NON sono piu' fissi.
+ * FIX BOTTONE-3-2-1: appaiono SOLO quando parte un download:
+ *   - PAUSA (arancione) <-> RIPRENDI (bottone mutabile);
+ *   - ANTEPRIMA (blu): apre la preview se il file ha pezzi, altrimenti toast;
+ *   - ELIMINA (rosso): dialog di conferma col NOME DEL FILE (estensione inclusa);
+ *     OK = cancella il file, pulisce la cache, interrompe il download.
+ * FIX BOTTONE-3-2-2: a download COMPLETO restano 2 soli bottoni:
+ *   APRI (verde) + ELIMINA (rosso): ANTEPRIMA sparisce (il file e' completo).
  */
 object TorrentScreenBuilder {
 
@@ -72,50 +78,15 @@ object TorrentScreenBuilder {
                 max = 100
                 progress = 0
             }
+            // FIX BOTTONE-3-2-1: contenitore VUOTO all'avvio: nessun bottone
+            // fisso. I bottoni appaiono solo a download partito (updateTorrentUi).
             torrentPreviewContainer = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
             }
 
-            // FIX TORRENT-PAUSA-1: pulsanti PAUSA <-> RIPRENDI per il download
-            // corrente (i pezzi scaricati restano: si prosegue dal punto esatto)
-            val pauseResumeRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "PAUSA DOWNLOAD", "#374151", 1f) {
-                activity.torrentEngine.pauseCurrentTorrent()
-                Toast.makeText(activity, "Download in pausa: i pezzi restano sul disco", Toast.LENGTH_SHORT).show()
-                // il ridisegno avviene al prossimo stato del motore
-            })
-            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "RIPRENDI", "#16A34A", 1f) {
-                activity.torrentEngine.resumeCurrentTorrent()
-                Toast.makeText(activity, "Download ripreso dal punto esatto", Toast.LENGTH_SHORT).show()
-            })
-            // FIX ANTEPRIMA-3MOTORI: anteprima del file che cresce
-            pauseResumeRow.addView(UiComponents.compactRowButton(activity, "ANTEPRIMA VLC", "#0284C7", 1f) {
-                val previewFile = activity.torrentEngine.getCurrentVideoFileForPreview()
-                if (previewFile != null) {
-                    UiComponents.openFullscreenVlcDialog(activity, activity.vlcManager, previewFile)
-                } else {
-                    Toast.makeText(activity, "File ancora a 0 byte, attendi qualche secondo.", Toast.LENGTH_SHORT).show()
-                }
-            })
-            statusCard.addView(pauseResumeRow)
-
-            val ctrlRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            ctrlRow.addView(UiComponents.compactRowButton(activity, "FERMA (MANTIENI)", "#374151", 1f) {
-                activity.torrentEngine.stopKeepFiles()
-            })
-            ctrlRow.addView(UiComponents.compactRowButton(activity, "ELIMINA CACHE", "#991B1B", 1f) {
-                activity.torrentEngine.stopAndClearCache()
-                torrentPreviewContainer.removeAllViews()
-            })
-
             statusCard.addView(torrentStatusText)
             statusCard.addView(torrentProgressBar)
             statusCard.addView(torrentPreviewContainer)
-            statusCard.addView(ctrlRow)
             addView(statusCard)
         }
     }
@@ -124,6 +95,7 @@ object TorrentScreenBuilder {
         activity: MainActivity,
         state: TorrentStreamState
     ) {
+        if (!::torrentStatusText.isInitialized) return
         when (state) {
             is TorrentStreamState.Idle -> {
                 torrentStatusText.text = "Nessun download BitTorrent attivo."
@@ -140,26 +112,17 @@ object TorrentScreenBuilder {
                     "${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
                 }
                 torrentStatusText.text = "$title\n$pausedLabel"
+                // FIX BOTTONE-3-2-1: i 3 bottoni vivono qui e si ridisegnano
+                // solo quando cambia lo stato (pausa/avvio), non a ogni tick.
+                TorrentRowUi.renderActiveRow(activity, torrentPreviewContainer, title)
             }
 
             is TorrentStreamState.Ready -> {
                 val title = state.torrentTitle.ifBlank { state.videoFile.name }
                 torrentProgressBar.progress = 100
                 torrentStatusText.text = "Completato: $title"
-                torrentPreviewContainer.removeAllViews()
-                torrentPreviewContainer.addView(
-                    UiComponents.compactButton(
-                        activity,
-                        "APRI FILE",
-                        "#16A34A"
-                    ) {
-                        UiComponents.openFileDirectly(
-                            activity,
-                            activity.vlcManager,
-                            state.videoFile
-                        )
-                    }
-                )
+                // FIX BOTTONE-3-2-2: completato -> 2 bottoni: APRI + ELIMINA
+                TorrentRowUi.renderCompletedRow(activity, torrentPreviewContainer, title, state.videoFile)
             }
 
             is TorrentStreamState.Error -> {
