@@ -7,15 +7,14 @@ import com.ultimatemule.app.MainActivity
 import java.io.File
 
 /**
- * FIX BOTTONE-3-2-1 / 3-2-2: riga di azioni del torrent IN CORSO e COMPLETATO,
- * usata sia dalla scheda Torrent sia dalla scheda Download (stessa gestione,
- * come richiesto).
+ * FIX BOTTONE-3-2-1: riga di azioni del torrent IN CORSO, usata sia dalla
+ * scheda Torrent sia dalla scheda Download (stessa gestione, come richiesto).
  *
  * Download ATTIVO -> 3 bottoni:
  *   [PAUSA arancione <-> RIPRENDI] + [ANTEPRIMA blu] + [ELIMINA rosso]
- * Download COMPLETATO -> 2 bottoni:
- *   [APRI verde] + [ELIMINA rosso]   (l'ANTEPRIMA sparisce)
- *
+ * Download COMPLETATO -> NESSUN bottone (richiesta utente): i pulsanti
+ *   appaiono SOLO quando un file e' in download; il completato sta in
+ *   Incoming/ e si apre dalla scheda File/Archivio.
  * I bottoni si ridisegnano solo quando cambia la FIRMA dello stato (pausa,
  * completamento): non a ogni tick di progresso, per non far lampeggiare la UI.
  */
@@ -39,18 +38,19 @@ object TorrentRowUi {
      * Riga del download ATTIVO (in pausa o in corso): 3 bottoni.
      * Il bottone mutabile e' PAUSA arancione quando scarica e RIPRENDI quando
      * e' in pausa (lo stato arriva dall'engine, non dal click).
+     * FIX SPARISCE-COMPLETO-1: se il torrent e' gia' completato NON si disegna
+     * alcun bottone (richiesta utente: i pulsanti appaiono SOLO quando un
+     * file e' in download; il completato sta in Incoming/, scheda File).
      */
     fun renderActiveRow(activity: MainActivity, container: LinearLayout, title: String) {
         val isPaused = activity.torrentEngine.isTorrentPausedByUser()
         val isCompleted = activity.torrentEngine.isTorrentFullyCompleted()
 
         if (isCompleted) {
-            // completato davvero: riga a 2 bottoni col file in Incoming/
-            val videoFile = activity.torrentEngine.getCompletedVideoFile()
-            if (videoFile != null) {
-                renderCompletedRow(activity, container, title, videoFile)
-                return
-            }
+            // completato: NESSUNA riga, NESSUN bottone, la scheda torna pulita
+            container.removeAllViews()
+            lastDrawnSignature[container] = "completed-hidden"
+            return
         }
 
         val signature = "active:$title:$isPaused"
@@ -111,51 +111,6 @@ object TorrentRowUi {
     }
 
     /**
-     * Riga del download COMPLETATO: 2 bottoni (APRI verde + ELIMINA rosso).
-     * Il file e' gia' in Incoming/: APRI lo apre con VLC.
-     */
-    fun renderCompletedRow(activity: MainActivity, container: LinearLayout, title: String, videoFile: File) {
-        val signature = "done:$title:${videoFile.absolutePath}"
-        if (signature == signatureOf(container) && container.childCount > 0) return
-        lastDrawnSignature[container] = signature
-
-        container.removeAllViews()
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 8)
-        }
-        val sizeMb = if (videoFile.exists()) videoFile.length() / (1024 * 1024) else 0L
-        row.addView(
-            UiComponents.infoLabel(
-                activity,
-                "Completato: file pronto in Incoming/ ($sizeMb MB)"
-            )
-        )
-
-        val buttons = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        // APRI verde: il file completato in Incoming/
-        buttons.addView(UiComponents.compactRowButton(activity, "APRI", GREEN, 1f) {
-            if (videoFile.exists() && videoFile.length() > 0L) {
-                UiComponents.openFileDirectly(activity, activity.vlcManager, videoFile)
-            } else {
-                // fallback: cerca per titolo in Incoming/
-                openCompletedByName(activity, title)
-            }
-        })
-
-        // ELIMINA rosso: anche sul completato (cancella il file da Incoming/)
-        buttons.addView(UiComponents.compactRowButton(activity, "ELIMINA", RED, 1f) {
-            showDeleteConfirmation(activity)
-        })
-
-        row.addView(buttons)
-        container.addView(row)
-    }
-
-    /**
      * FIX ELIMINA-CONFERMA-1: dialog "sei sicuro di cancellare" con il NOME
      * DEL FILE (estensione inclusa, es. "spiderman.mkv"). OK elimina il file
      * e pulisce la cache/interrompe il download; ANNULLA riporta i bottoni.
@@ -199,27 +154,6 @@ object TorrentRowUi {
                         f.delete()
                     }
                 }
-            }
-        } catch (_: Exception) {}
-    }
-
-    /** Fallback APRI: cerca in Incoming/ un file col titolo del torrent. */
-    private fun openCompletedByName(activity: MainActivity, title: String) {
-        try {
-            val base = File(UiComponents.getBaseMulePath(activity))
-            val incoming = File(base, "Incoming")
-            val key = title.lowercase().substringBeforeLast('.').trim()
-            val match = incoming.listFiles()?.firstOrNull { f ->
-                f.isFile && f.name.lowercase().substringBeforeLast('.').trim() == key
-            }
-            if (match != null && match.length() > 0L) {
-                UiComponents.openFileDirectly(activity, activity.vlcManager, match)
-            } else {
-                android.widget.Toast.makeText(
-                    activity, "File completato: aprilo dalla scheda Archivio",
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
-                activity.selectScreen(5)
             }
         } catch (_: Exception) {}
     }
