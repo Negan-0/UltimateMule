@@ -99,7 +99,27 @@ class TorrentStreamEngine(private val context: Context) {
     private val _state = MutableStateFlow<TorrentStreamState>(TorrentStreamState.Idle)
     val state: StateFlow<TorrentStreamState> = _state.asStateFlow()
 
-    private fun resolveTargetBaseDir(): File {
+    /**
+     * FIX TEMP-INCOMING-1: durante il download il torrent viene salvato nella
+     * cartella Temp/ (come eMule col .part): il file passa in Incoming/ SOLO
+     * quando il download e' davvero completo (vedi onTorrentFullyCompleted).
+     */
+    private fun resolveTempDir(): File {
+        val prefs = context.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
+        val defaultPath = File(Environment.getExternalStorageDirectory(), "UltimateMule").absolutePath
+        val customBase = prefs.getString("custom_download_path", defaultPath) ?: defaultPath
+
+        if (Environment.isExternalStorageManager()) {
+            val temp = File(customBase, "Temp")
+            if (temp.mkdirs() || temp.exists()) {
+                return temp
+            }
+        }
+        return File(context.cacheDir, "torrent_stream").apply { if (!exists()) mkdirs() }
+    }
+
+    /** Cartella finale dei file completati (in alternativa alla cache interna). */
+    private fun resolveIncomingDir(): File {
         val prefs = context.getSharedPreferences("UltimateMulePrefs", Context.MODE_PRIVATE)
         val defaultPath = File(Environment.getExternalStorageDirectory(), "UltimateMule").absolutePath
         val customBase = prefs.getString("custom_download_path", defaultPath) ?: defaultPath
@@ -165,7 +185,9 @@ class TorrentStreamEngine(private val context: Context) {
                 removeAllActiveTorrents(session, deleteFiles = false)
                 delay(450)
 
-                currentSaveDir = resolveTargetBaseDir().apply { mkdirs() }
+                // FIX TEMP-INCOMING-1: il download parte in Temp/ (non in Incoming/):
+                // il file finira' in Incoming/ SOLO al reale 100%.
+                currentSaveDir = resolveTempDir().apply { mkdirs() }
 
                 when (val resolved = resolveTorrentInputOnly(rawInput)) {
                     is ResolvedInput.Magnet -> {
@@ -710,29 +732,100 @@ class TorrentStreamEngine(private val context: Context) {
         return if (videoFile.exists() && videoFile.length() > 0L) videoFile else null
     }
 
+    /**
+     * FIX BOTTONE-3-2-2: file del torrent COMPLETATO (ora in Incoming/):
+     * dopo lo spostamento da Temp/ il percorso originale non esiste piu',
+     * quindi si cerca in Incoming/ per nome del file o per titolo.
+     */
+    fun getCompletedVideoFile(): File? {
+        // il file ancora in Temp (prima dello spostamento)?
+        getCurrentVideoFileForPreview()?.let { return it }
+        // gia' spostato: cerca in Incoming/
+        return try {
+            val incoming = resolveIncomingDir()
+            val wanted = selectedVideoFile?.name?.lowercase()
+                ?: "$currentTorrentTitle.mkv".lowercase()
+            val noExt = wanted!!.removeSuffix(".part").substringBeforeLast('.')
+            incoming.listFiles()?.firstOrNull { f ->
+                f.isFile && f.length() > 0L && (
+                    f.name.lowercase() == wanted ||
+                        f.name.lowercase().substringBeforeLast('.') == noExt
+                    )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * FIX ELIMINA-CONFERMA-1: nome del file in download (con estensione) da
+     * mostrare nel dialog di conferma ELIMINA: "spiderman.mkv".
+     */
+    fun getCurrentFileNameForDelete(): String {
+        val name = selectedVideoFile?.name?.takeIf { it.isNotBlank() }
+            ?: currentTorrentTitle.ifBlank { "torrent" }
+        // se manca l'estensione si aggiunge quella tipica del contenuto
+        return if (name.contains('.')) name else "$name.mkv"
+    }
+
+    /**
+     * FIX ELIMINA-CONFERMA-1: ELIMINA totale del download corrente:
+     * interrompe il torrent, cancella i file parziali in Temp/ (cache pulita)
+     * e riporta l'engine in Idle. Il file COMPLETO in Incoming non viene
+     * toccato (quello e' un file finale dell'utente).
+     */
+    fun deleteCurrentTorrent() {
+        val saveDir = currentSaveDir
+        monitorJob?.cancel()
+        monitorJob = null
+        selectedVideoFile = null
+        scope.launch {
+            try {
+                val session = sharedSession
+                if (session != null && session.isRunning) {
+                    removeAllActiveTorrents(session, deleteFiles = true)
+                    delay(250)
+                }
+            } catch (_: Throwable) {}
+            // FIX ELIMINA-CONFERMA-1: pulizia dei residui in Temp/ anche se la
+            // sessione non ha cancellato tutto (file .part, pezzi sparsi).
+            try {
+                saveDir.listFiles()?.forEach { f ->
+                    val n = f.name.lowercase()
+                    if (n.endsWith(".part") || n.endsWith(".resume") || n.endsWith(".pfcl") ||
+                        n.startsWith(".resume") || n.startsWith("remote_")
+                    ) {
+                        f.delete()
+                    }
+                }
+            } catch (_: Throwable) {}
+            currentHandle = null
+            isPausedByUser = false
+            isFullyCompleted = false
+            completionNotified = false
+            _state.value = TorrentStreamState.Idle
+        }
+    }
+
     /** Ultimo progresso noto (0-100) per mostrare la barra durante la pausa. */
     private var lastKnownProgressPercent: Int = 0
 
     /**
-     * FIX TORRENT-PAUSA-3 + FIX NOTIFY-1: completamento REALE del torrent:
-     * 1) sposta il file nella cartella Incoming (il download e' finito);
-     * 2) emette Ready con il file completato (l'utente lo puo' aprire);
+     * FIX TORRENT-PAUSA-3 + FIX NOTIFY-1 + FIX TEMP-INCOMING-1:
+     * completamento REALE del torrent:
+     * 1) il file viene SPOSTATO da Temp/ a Incoming/ (solo ora e' completo);
+     * 2) si emette Ready con il file in Incoming (APRI verde nella scheda);
      * 3) notifica "nomefile completato (BitTorrent)" con suono, una volta sola.
      */
     private fun onTorrentFullyCompleted(handle: TorrentHandle, status: TorrentStatus) {
         try {
             val videoFile = selectedVideoFile
-            if (videoFile != null && videoFile.exists() && videoFile.length() > 0L) {
-                _state.value = TorrentStreamState.Ready(
-                    videoFile = videoFile,
-                    torrentTitle = currentTorrentTitle.ifBlank { videoFile.name }
-                )
-            } else {
-                _state.value = TorrentStreamState.Ready(
-                    videoFile = videoFile ?: File(currentSaveDir, currentTorrentTitle),
-                    torrentTitle = currentTorrentTitle
-                )
-            }
+            val movedFile = moveTorrentToIncoming(videoFile)
+
+            _state.value = TorrentStreamState.Ready(
+                videoFile = movedFile ?: videoFile ?: File(resolveIncomingDir(), currentTorrentTitle),
+                torrentTitle = currentTorrentTitle.ifBlank { movedFile?.name ?: videoFile?.name ?: "Torrent" }
+            )
 
             if (!completionNotified) {
                 completionNotified = true
@@ -741,10 +834,65 @@ class TorrentStreamEngine(private val context: Context) {
                 }
                 // FIX NOTIFY-1: "Superman completato" visiva + audio anche per torrent
                 com.ultimatemule.app.ed2k.DownloadNotifier.onCompleted(displayTitle, "BitTorrent")
-                logToFile("Completato al 100%: $displayTitle (notifica inviata)")
+                logToFile("Completato al 100%: $displayTitle (notifica inviata, file in Incoming)")
             }
         } catch (e: Throwable) {
             logToFile("Errore in completamento torrent: ${e.message}")
+        }
+    }
+
+    /**
+     * FIX TEMP-INCOMING-1: sposta il file completato da Temp/ a Incoming/.
+     * Supporta anche i torrent multi-file (cartella con dentro il video):
+     * si sposta il file video piu' grande; se non si trova si copia il file
+     * piu' grande presente nella cartella di salvataggio del torrent.
+     * Ritorna il file ORA in Incoming/ (o null se non spostabile).
+     */
+    private fun moveTorrentToIncoming(videoFile: File?): File? {
+        try {
+            val incoming = resolveIncomingDir().apply { mkdirs() }
+            val src = videoFile?.takeIf { it.exists() && it.length() > 0L }
+                ?: currentSaveDir.listFiles()?.filter { it.isFile }?.maxByOrNull { it.length() }
+                ?: return null
+
+            val dst = File(incoming, src.name)
+            if (dst.exists()) {
+                // gia' presente: sovrascrive solo se sorgente piu' recente/grande
+                if (dst.length() >= src.length()) return dst
+                dst.delete()
+            }
+
+            // rinomina .part -> nome finale se il file ancora lo ha
+            val finalDst = if (dst.name.endsWith(".part")) {
+                File(incoming, dst.name.removeSuffix(".part"))
+            } else dst
+
+            val ok = src.renameTo(finalDst)
+            if (!ok) {
+                // fallback cross-device: copia + cancella
+                src.copyTo(finalDst, overwrite = true)
+                src.delete()
+            }
+
+            // FIX ELIMINA-CACHE-1: pulizia dei file di supporto del torrent
+            // (.fastresume/.pfcl/parte-torrent rimasti in Temp): la cartella
+            // Temp non conserva tracce del download completato.
+            try {
+                currentSaveDir.listFiles()?.forEach { f ->
+                    val n = f.name.lowercase()
+                    if (n.endsWith(".resume") || n.endsWith(".pfcl") ||
+                        n.startsWith(".resume") || n.startsWith("remote_")
+                    ) {
+                        f.delete()
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            logToFile("File completato spostato: ${finalDst.name} -> Incoming/")
+            return finalDst
+        } catch (e: Throwable) {
+            logToFile("Errore spostamento in Incoming: ${e.message}")
+            return videoFile
         }
     }
 
