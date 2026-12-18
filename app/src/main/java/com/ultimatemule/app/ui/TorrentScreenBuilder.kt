@@ -42,7 +42,7 @@ object TorrentScreenBuilder {
                 if (input.isNotEmpty()) {
                     FilesVlcScreenBuilder.activeDownloadBoxInFiles?.visibility = View.VISIBLE
                     activity.torrentEngine.startStream(input)
-                    Toast.makeText(activity, "Scaricamento BitTorrent avviato!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "IN DOWNLOAD", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(activity, "Inserisci un link Magnet o Torrent", Toast.LENGTH_SHORT).show()
                 }
