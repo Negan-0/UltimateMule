@@ -60,7 +60,6 @@ object SearchScreenBuilder {
             orientation = LinearLayout.VERTICAL
 
             addView(UiComponents.sectionTitle(activity, "Ricerca Globale (eMule eD2K/KAD, Siti Torrent & mIRC XDCC)"))
-            addView(UiComponents.infoLabel(activity, "I 3 motori lavorano separatamente. Il bottone verde SCARICA; durante il download diventa arancione DOWNLOAD e alla fine blu COMPLETATO: cosi' non scarichi due volte lo stesso file."))
 
             val searchInput = UiComponents.styledEditText(activity, "").apply {
                 hint = "Es. The Boys, film 1080p, mp3..."
