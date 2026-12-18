@@ -42,6 +42,10 @@ object FilesVlcScreenBuilder {
     lateinit var activeDownloadTitleInFiles: TextView
     lateinit var activeDownloadProgressInFiles: ProgressBar
 
+    // FIX INDICATORI-1: riga indicatori (velocita' | avanzamento | peer) della
+    // scheda Download, gemella di quella nella scheda Torrent.
+    lateinit var activeDownloadStatsInFiles: TextView
+
     // FIX DCC-SCHEDA-1: sezione dedicata ai download mIRC XDCC
     var activeDccBoxInFiles: LinearLayout? = null
     lateinit var activeDccTitleInFiles: TextView
@@ -155,6 +159,10 @@ object FilesVlcScreenBuilder {
                 max = 100
                 progress = 0
             }
+            // FIX INDICATORI-1 (richiesta utente): riga dedicata agli
+            // indicatori in tempo reale, identica alla scheda Torrent:
+            // velocita' di download, avanzamento percentuale, peer collegati.
+            activeDownloadStatsInFiles = UiComponents.infoLabel(activity, "")
             // FIX TORRENT-RIGA-1: righe del torrent con pausa/riprendi/anteprima
             activeTorrentPreviewHolder = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -162,6 +170,7 @@ object FilesVlcScreenBuilder {
 
             activeDownloadBoxInFiles?.addView(activeDownloadTitleInFiles)
             activeDownloadBoxInFiles?.addView(activeDownloadProgressInFiles)
+            activeDownloadBoxInFiles?.addView(activeDownloadStatsInFiles)
             activeDownloadBoxInFiles?.addView(activeTorrentPreviewHolder)
             addView(activeDownloadBoxInFiles)
         }
@@ -415,7 +424,9 @@ object FilesVlcScreenBuilder {
             state
         )
 
-        if (!::activeDownloadTitleInFiles.isInitialized || !::activeDownloadProgressInFiles.isInitialized) {
+        if (!::activeDownloadTitleInFiles.isInitialized || !::activeDownloadProgressInFiles.isInitialized ||
+            !::activeDownloadStatsInFiles.isInitialized
+        ) {
             return
         }
 
@@ -423,6 +434,7 @@ object FilesVlcScreenBuilder {
             is TorrentStreamState.Idle -> {
                 activeDownloadTitleInFiles.text = "Nessun download BitTorrent attivo."
                 activeDownloadProgressInFiles.progress = 0
+                activeDownloadStatsInFiles.text = ""
                 if (lastTorrentSignature.isNotEmpty()) {
                     lastTorrentSignature = ""
                     activeTorrentPreviewHolder.removeAllViews()
@@ -430,11 +442,20 @@ object FilesVlcScreenBuilder {
             }
 
             is TorrentStreamState.Buffering -> {
-                // FIX MSG-DOPPIO-1: UNA sola riga di stato per file: titolo +
-                // stato; la velocita' e' gia' nella riga infoLabel di TorrentRowUi.
+                // FIX MSG-DOPPIO-1: UNA sola riga di stato per file: titolo.
                 val title = state.torrentTitle.ifBlank { "Torrent in corso" }
                 activeDownloadTitleInFiles.text = title
                 activeDownloadProgressInFiles.progress = state.progressPercent
+                // FIX INDICATORI-1 (richiesta utente): stessi indicatori della
+                // scheda Torrent, anche qui: velocita' di download, poi
+                // avanzamento percentuale, infine i peer.
+                activeDownloadStatsInFiles.text =
+                    if (activity.torrentEngine.isTorrentPausedByUser()) {
+                        "In pausa | Avanzamento: ${state.progressPercent}%"
+                    } else {
+                        "${state.statusText} | Velocità: ${state.downloadSpeedKbps} KB/s | " +
+                            "Avanzamento: ${state.progressPercent}% | Peer: ${state.peers}"
+                    }
                 TorrentRowUi.renderActiveRow(activity, activeTorrentPreviewHolder, title)
             }
 
@@ -445,6 +466,7 @@ object FilesVlcScreenBuilder {
                 // vive in Incoming/ e si apre dalla scheda File/Archivio.
                 activeDownloadTitleInFiles.text = "Nessun download BitTorrent attivo."
                 activeDownloadProgressInFiles.progress = 0
+                activeDownloadStatsInFiles.text = ""
                 if (lastTorrentSignature.isNotEmpty()) {
                     lastTorrentSignature = ""
                     activeTorrentPreviewHolder.removeAllViews()
@@ -454,6 +476,7 @@ object FilesVlcScreenBuilder {
 
             is TorrentStreamState.Error -> {
                 activeDownloadTitleInFiles.text = "Errore: ${state.message}"
+                activeDownloadStatsInFiles.text = ""
                 if (lastTorrentSignature.isNotEmpty()) {
                     lastTorrentSignature = ""
                     activeTorrentPreviewHolder.removeAllViews()
@@ -470,3 +493,4 @@ object FilesVlcScreenBuilder {
         ArchiveScreenBuilder.refreshFiles(activity)
     }
 }
+            
