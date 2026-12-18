@@ -62,13 +62,6 @@ object TorrentRowUi {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 8, 0, 8)
         }
-        row.addView(
-            UiComponents.infoLabel(
-                activity,
-                if (isPaused) "In pausa: i pezzi scaricati restano sul disco"
-                else "In download: il file cresce in Temp/"
-            )
-        )
 
         val buttons = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
