@@ -106,10 +106,15 @@ object TorrentScreenBuilder {
             is TorrentStreamState.Buffering -> {
                 val title = state.torrentTitle.ifBlank { "Torrent in corso" }
                 torrentProgressBar.progress = state.progressPercent
+                // FIX INDICATORI-1 (richiesta utente): accanto allo stato la
+                // VELOCITA' di download, poi l'AVANZAMENTO percentuale, infine
+                // i PEER: "Scaricamento BitTorrent... | Velocità: X KB/s |
+                // Avanzamento: Y% | Peer: N".
                 val pausedLabel = if (activity.torrentEngine.isTorrentPausedByUser()) {
-                    "IN PAUSA (premi RIPRENDI: nessun pezzo si riscarica)"
+                    "IN PAUSA (premi RIPRENDI: nessun pezzo si riscarica) | Avanzamento: ${state.progressPercent}%"
                 } else {
-                    "${state.statusText} | ${state.downloadSpeedKbps} KB/s | Peer: ${state.peers}"
+                    "${state.statusText} | Velocità: ${state.downloadSpeedKbps} KB/s | " +
+                        "Avanzamento: ${state.progressPercent}% | Peer: ${state.peers}"
                 }
                 torrentStatusText.text = "$title\n$pausedLabel"
                 // FIX BOTTONE-3-2-1: i 3 bottoni vivono qui e si ridisegnano
