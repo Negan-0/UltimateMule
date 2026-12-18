@@ -43,6 +43,18 @@ object SearchScreenBuilder {
     /** Stati possibili di un risultato rispetto ai download dell'utente. */
     private enum class DownloadState { NOT_DOWNLOADED, IN_DOWNLOAD, COMPLETED }
 
+    // =========================================================================
+    // FIX STATO-LIVE-1: memoria dei risultati correnti e del contenitore, per
+    // RIDISEGNARE gli stati (verde/arancione/blu) quando cambia la situazione
+    // (download completato, file eliminato dalla scheda File) senza rifare la
+    // ricerca. Ogni riga tiene il suo bottone e il suo risultato.
+    // =========================================================================
+    private var lastResults: List<GlobalSearchEngine.SearchResult> = emptyList()
+    private var lastResultsContainer: LinearLayout? = null
+    private var lastNetFilter: GlobalSearchEngine.NetworkType = GlobalSearchEngine.NetworkType.ALL
+    private var lastCatFilter: GlobalSearchEngine.FileCategory = GlobalSearchEngine.FileCategory.ALL
+    private var lastQuery = ""
+
     fun build(activity: MainActivity): LinearLayout {
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -166,16 +178,22 @@ object SearchScreenBuilder {
             )
             resultsContainer.removeAllViews()
 
+            // FIX STATO-LIVE-1: si ricordano i risultati correnti (con i filtri
+            // della ricerca) cosi' refreshCurrentResults puo' ridisegnare gli
+            // stati senza rifare la ricerca.
+            lastResults = results
+            lastResultsContainer = resultsContainer
+            lastQuery = query
+            lastNetFilter = netFilter
+            lastCatFilter = catFilter
+
             if (results.isEmpty()) {
                 resultsContainer.addView(UiComponents.infoLabel(activity, "Nessun file trovato per \"$query\"."))
                 return@launch
             }
 
-            // FIX STATO-RICERCA-1: fotografia di Temp/Incoming fatta a fine
-            // ricerca: ogni card la usa per il proprio stato colore.
-            val incomingNames = scanDirNames(activity, subFolder = "Incoming")
-            val tempPartNames = scanDirNames(activity, subFolder = "Temp")
-
+            // Header del numero di risultati (come prima: con conteggio per
+            // categoria quando e' stato chiesto un formato specifico).
             val inCategory = if (catFilter == GlobalSearchEngine.FileCategory.ALL) {
                 results.size
             } else {
@@ -189,108 +207,150 @@ object SearchScreenBuilder {
             resultsContainer.addView(UiComponents.infoLabel(activity, headerText))
 
             results.forEach { res ->
-                val card = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(Color.parseColor("#1C212B"))
-                    setPadding(20, 16, 20, 16)
-                    val lp = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
-                    lp.setMargins(0, 0, 0, 14)
-                    layoutParams = lp
-                }
+                resultsContainer.addView(buildResultCard(activity, res))
+            }
+        }
+    }
 
-                val netTag = when (res.network) {
-                    GlobalSearchEngine.NetworkType.ED2K_KAD -> "eMule"
-                    GlobalSearchEngine.NetworkType.TORRENT -> "Torrent"
-                    GlobalSearchEngine.NetworkType.IRC_XDCC -> "mIRC"
-                    else -> "P2P"
-                }
+    /**
+     * Card di un risultato: titolo, dettagli e bottone di stato. Il bottone
+     * NON e' statico: al click SCARICA muta aspetto da solo (FIX
+     * BOTTONE-RICERCA-1) e l'intera riga viene ridisegnata da
+     * refreshCurrentResults appena cambia lo stato reale (FIX STATO-LIVE-1).
+     */
+    private fun buildResultCard(activity: MainActivity, res: GlobalSearchEngine.SearchResult): LinearLayout {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1C212B"))
+            setPadding(20, 16, 20, 16)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, 14)
+            layoutParams = lp
+        }
 
-                val titleView = TextView(activity).apply {
-                    text = "[$netTag | ${res.fileExtension}]  ${res.title}"
-                    textSize = 13f
-                    setTextColor(Color.WHITE)
-                    setTypeface(null, Typeface.BOLD)
-                }
+        val netTag = when (res.network) {
+            GlobalSearchEngine.NetworkType.ED2K_KAD -> "eMule"
+            GlobalSearchEngine.NetworkType.TORRENT -> "Torrent"
+            GlobalSearchEngine.NetworkType.IRC_XDCC -> "mIRC"
+            else -> "P2P"
+        }
 
-                val detailsView = TextView(activity).apply {
-                    // FIX RICERCA-14 (provenienza): si vede il SITO dove il file
-                    // e' stato pescato: knaben.org, therarbg.to, bitsearch.eu...
-                    text = "Dim: ${res.sizeText}  |  Fonti: ${res.sources}  |  Sito: ${res.providerName}"
-                    textSize = 11f
-                    setTextColor(Color.parseColor("#38BDF8"))
-                    setPadding(0, 6, 0, 10)
-                }
+        val titleView = TextView(activity).apply {
+            text = "[$netTag | ${res.fileExtension}]  ${res.title}"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+        }
 
-                val btnRow = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                }
+        val detailsView = TextView(activity).apply {
+            // FIX RICERCA-14 (provenienza): si vede il SITO dove il file
+            // e' stato pescato: knaben.org, therarbg.to, bitsearch.eu...
+            text = "Dim: ${res.sizeText}  |  Fonti: ${res.sources}  |  Sito: ${res.providerName}"
+            textSize = 11f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(0, 6, 0, 10)
+        }
 
-                // ---- STATO DEL DOWNLOAD per questo risultato ----
-                val state = resolveDownloadState(activity, res, incomingNames, tempPartNames)
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
 
-                val downloadButton = when (state) {
-                    DownloadState.COMPLETED -> UiComponents.compactRowButton(activity, "COMPLETATO", "#1D4ED8", 1f) {
-                        // Gia' scaricato: si apre/controlla, non si riscarica.
-                        openCompletedFile(activity, res)
-                    }
-                    DownloadState.IN_DOWNLOAD -> UiComponents.compactRowButton(activity, "DOWNLOAD", "#F97316", 1f) {
-                        // In corso o .part presente: si va alla scheda Download.
+        // ---- STATO DEL DOWNLOAD per questo risultato ----
+        val downloadButton = buildStateButton(activity, res)
+        downloadButton.isClickable = true
+
+        btnRow.addView(downloadButton)
+
+        btnRow.addView(UiComponents.compactRowButton(activity, "ISPEZIONA", "#374151", 1f) {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle("Ispezione [${res.fileExtension}]")
+                .setMessage(res.inspectionSummary)
+                .setPositiveButton("SCARICA CON ${netTag.uppercase()}") { dlg, _ ->
+                    if (resolveDownloadStateFresh(activity, res) == DownloadState.NOT_DOWNLOADED) {
+                        // FIX BOTTONE-RICERCA-1: anche dall'ispezione il
+                        // bottone principale della card muta aspetto.
+                        (downloadButton as? android.widget.Button)?.let { b ->
+                            b.text = "DOWNLOAD"
+                            b.setBackgroundColor(Color.parseColor("#F97316"))
+                        }
+                        FilesVlcScreenBuilder.dispatchDownload(activity, res)
+                        activity.selectScreen(4)
+                    } else {
+                        Toast.makeText(activity, "File gia' in download o completato: guarda la scheda Download", Toast.LENGTH_LONG).show()
                         activity.selectScreen(4)
                     }
-                    DownloadState.NOT_DOWNLOADED -> {
-                        // Bottone verde: alla pressione parte il download e il
-                        // bottone STESSO muta in arancione "DOWNLOAD" (FIX
-                        // BOTTONE-RICERCA-1: feedback immediato, senza attendere
-                        // la prossima ricerca). FIX IT-1: il lambda di click di
-                        // compactRowButton NON riceve parametri (niente "it"):
-                        // il riferimento al bottone si aggancia DOPO la creazione.
-                        var clickedButton: android.widget.Button? = null
-                        val btn = UiComponents.compactRowButton(activity, "SCARICA", "#16A34A", 1f) {
-                            clickedButton?.let { b ->
-                                b.text = "DOWNLOAD"
-                                b.setBackgroundColor(Color.parseColor("#F97316"))
-                            }
-                            FilesVlcScreenBuilder.dispatchDownload(activity, res)
-                            activity.selectScreen(4)
-                        }
-                        clickedButton = btn
-                        btn
-                    }
                 }
-                downloadButton.isClickable = true
+                .setNegativeButton("Chiudi", null)
+                .show()
+        })
 
-                btnRow.addView(downloadButton)
+        card.addView(titleView)
+        card.addView(detailsView)
+        card.addView(btnRow)
+        return card
+    }
 
-                btnRow.addView(UiComponents.compactRowButton(activity, "ISPEZIONA", "#374151", 1f) {
-                    android.app.AlertDialog.Builder(activity)
-                        .setTitle("Ispezione [${res.fileExtension}]")
-                        .setMessage(res.inspectionSummary)
-                        .setPositiveButton("SCARICA CON ${netTag.uppercase()}") { dlg, _ ->
-                            if (resolveDownloadState(activity, res, incomingNames, tempPartNames) == DownloadState.NOT_DOWNLOADED) {
-                                // FIX BOTTONE-RICERCA-1: anche dall'ispezione il
-                                // bottone principale della card muta aspetto.
-                                (downloadButton as? android.widget.Button)?.let { b ->
-                                    b.text = "DOWNLOAD"
-                                    b.setBackgroundColor(Color.parseColor("#F97316"))
-                                }
-                                FilesVlcScreenBuilder.dispatchDownload(activity, res)
-                                activity.selectScreen(4)
-                            } else {
-                                Toast.makeText(activity, "File gia' in download o completato: guarda la scheda Download", Toast.LENGTH_LONG).show()
-                                activity.selectScreen(4)
-                            }
-                        }
-                        .setNegativeButton("Chiudi", null)
-                        .show()
-                })
+    /**
+     * FIX STATO-LIVE-1: bottone dello stato per il risultato res. I colori
+     * sono quelli richiesti dall'utente:
+     *   verde  SCARICA    -> non posseduto;
+     *   arancione DOWNLOAD -> in download (o .part in Temp);
+     *   blu scuro COMPLETATO -> in Incoming (titolo+formato+dimensione combaciano).
+     */
+    private fun buildStateButton(activity: MainActivity, res: GlobalSearchEngine.SearchResult): android.widget.Button {
+        val state = resolveDownloadStateFresh(activity, res)
+        return when (state) {
+            DownloadState.COMPLETED -> UiComponents.compactRowButton(activity, "COMPLETATO", "#1D4ED8", 1f) {
+                // Gia' scaricato: si apre/controlla, non si riscarica.
+                openCompletedFile(activity, res)
+            }
+            DownloadState.IN_DOWNLOAD -> UiComponents.compactRowButton(activity, "DOWNLOAD", "#F97316", 1f) {
+                // In corso o .part presente: si va alla scheda Download.
+                activity.selectScreen(4)
+            }
+            DownloadState.NOT_DOWNLOADED -> {
+                // Bottone verde: alla pressione parte il download e il
+                // bottone STESSO muta in arancione "DOWNLOAD" (FIX
+                // BOTTONE-RICERCA-1: feedback immediato, senza attendere
+                // la prossima ricerca). FIX IT-1: il lambda di click di
+                // compactRowButton NON riceve parametri (niente "it"):
+                // il riferimento al bottone si aggancia DOPO la creazione.
+                var clickedButton: android.widget.Button? = null
+                val btn = UiComponents.compactRowButton(activity, "SCARICA", "#16A34A", 1f) {
+                    clickedButton?.let { b ->
+                        b.text = "DOWNLOAD"
+                        b.setBackgroundColor(Color.parseColor("#F97316"))
+                    }
+                    FilesVlcScreenBuilder.dispatchDownload(activity, res)
+                    activity.selectScreen(4)
+                }
+                clickedButton = btn
+                btn
+            }
+        }
+    }
 
-                card.addView(titleView)
-                card.addView(detailsView)
-                card.addView(btnRow)
-                resultsContainer.addView(card)
+    /**
+     * FIX STATO-LIVE-1: RIDISEGNA gli stati dei risultati correnti (ultima
+     * ricerca) senza rifarla. Caso tipico: il torrent in download finisce
+     * (arancione DOWNLOAD -> blu COMPLETATO) oppure il file viene eliminato
+     * dalla scheda File (blu/arancione -> verde SCARICA). Chiamato:
+     *   - quando la scheda Ricerca viene aperta (selectScreen(1));
+     *   - quando il motore torrent emette Ready (download completato);
+     *   - quando il motore torrent torna Idle (download rimosso/eliminato).
+     */
+    fun refreshCurrentResults(activity: MainActivity) {
+        val container = lastResultsContainer ?: return
+        if (lastResults.isEmpty()) return
+        scope.launch {
+            // FIX STATO-LIVE-1: si ridisegnano le card con gli stati FRESCI
+            // (scansione di Incoming/Temp e stato engine in tempo reale).
+            container.removeAllViews()
+            lastResults.forEach { res ->
+                container.addView(buildResultCard(activity, res))
             }
         }
     }
@@ -300,12 +360,26 @@ object SearchScreenBuilder {
     // =========================================================================
 
     /**
-     * Nomi file (chiavi NORMALIZZATE: minuscolo, senza punti/underscore/spazi,
-     * senza estensione) presenti in una sotto-cartella, anche nelle
-     * sotto-cartelle (torrent multi-file: "NomeTorrent/video.mkv").
+     * FIX MATCH-3FATTORI-1 (richiesta utente): il file posseduto NON si
+     * riconosce piu' solo dal titolo: servono TITOLo + FORMATO + DIMENSIONE.
+     * Esatto l'esempio dell'utente: cerca "6 Underground Mircrew" e in
+     * Incoming c'e' "6 Underground (2019) AC3 5.1 ITA.ENG 1080p H265 sub
+     * ita.eng Sp33dy94-MIRCrew.mkv" (2.85 GB): solo quello e' COMPLETATO;
+     * un'altra release con altro nome/formato/dimensione resta verde
+     * SCARICA anche se il titolo e' simile.
      */
-    private fun scanDirNames(activity: MainActivity, subFolder: String): MutableSet<String> {
-        val names = mutableSetOf<String>()
+
+    /** Un file trovato sul disco (Incoming/Temp) con TUTTE le sue info. */
+    private data class OwnedFile(
+        val file: File,
+        val key: String,
+        val ext: String,
+        val sizeBytes: Long
+    )
+
+    /** Elenco ricorsivo dei file posseduti in Incoming/ e Temp/. */
+    private fun scanOwnedFiles(activity: MainActivity, subFolder: String): List<OwnedFile> {
+        val out = mutableListOf<OwnedFile>()
         try {
             val base = File(UiComponents.getBaseMulePath(activity))
             val dir = File(base, subFolder)
@@ -318,12 +392,25 @@ object SearchScreenBuilder {
                 // "vedeva" i file di Incoming).
                 dir.walkTopDown().forEach { f ->
                     if (f.isFile) {
-                        names.add(normalizeFileKey(f.name))
+                        out.add(
+                            OwnedFile(
+                                file = f,
+                                key = normalizeFileKey(f.name),
+                                ext = fileExtensionOf(f.name),
+                                sizeBytes = f.length()
+                            )
+                        )
                     }
                 }
             }
         } catch (_: Exception) {}
-        return names
+        return out
+    }
+
+    /** Estensione REALE del file: "video.part" -> "mkv" (nome .part del .mkv). */
+    private fun fileExtensionOf(name: String): String {
+        val n = name.lowercase().removeSuffix(".part")
+        return n.substringAfterLast('.', "").ifBlank { "" }
     }
 
     /** Chiave normalizzata di un nome/titolo: "The.Boys S01" -> "theboyss01". */
@@ -338,73 +425,141 @@ object SearchScreenBuilder {
     }
 
     /**
-     * Confronto tollerante fra due chiavi normalizzate: uguaglianza esatta,
-     * oppure contenimento (una contiene l'altra) SOLO se entrambe lunghe >= 10
-     * cosi' i titoli brevi non danno falsi positivi.
+     * FIX MATCH-3FATTORI-1: confronto TITOLO a token (non piu' per soli
+     * contenimenti generosi, che rendevano COMPLETATO release diverse).
+     * La chiave del risultato viene spezzata in token; il file posseduto e'
+     * "quello" solo se la sequenza dei token e' IDENTICA (i token sono
+     * rilevanti: parole e TAG tipo "ac3", "itaeng", "1080p", "h265",
+     * "mircrcew"->"mircrew" dopo normalizzazione, "sp33dy94mircrcew"...).
      */
     private fun keysMatch(a: String, b: String): Boolean {
         if (a.isBlank() || b.isBlank()) return false
-        if (a == b) return true
-        return a.length >= 10 && b.length >= 10 && (a.contains(b) || b.contains(a))
+        return a == b
     }
 
     /**
-     * Stato del risultato rispetto ai download dell'utente:
-     *  - COMPLETATO   -> file (senza estensione) presente in Incoming;
-     *  - IN_DOWNLOAD  -> .part in Temp OPPURE in corsa nell'engine eMule/DCC
-     *                    OPPURE torrent in pausa/attivo nell'engine torrent;
-     *  - NOT_DOWNLOADED -> nulla di tutto cio'.
+     * FIX MATCH-3FATTORI-1: stesso file? Il risultato ha titolo+formato+
+     * dimensione: e' COMPLETATO solo se il file in Incoming ha STESSO
+     * formato, STESSA dimensione (+/-2%) e titolo combaciante (chiave uguale
+     * o tutti i token del risultato contenuti nella chiave del file).
      */
-    private fun resolveDownloadState(
-        activity: MainActivity,
-        res: GlobalSearchEngine.SearchResult,
-        incomingNames: Set<String>,
-        tempPartNames: Set<String>
-    ): DownloadState {
-        // FIX VISUAL-INCOMING-1: chiave NORMALIZZATA del risultato (come i nomi
-        // scansionati): "The.Boys.2024" e "the boys 2024" fanno match.
-        val baseKey = normalizeFileKey(res.title)
-        if (baseKey.isBlank()) return DownloadState.NOT_DOWNLOADED
+    private fun isSameFile(owned: OwnedFile, res: GlobalSearchEngine.SearchResult): Boolean {
+        val resKey = normalizeFileKey(res.title)
 
-        // 1) gia' completato: in Incoming c'e' il file
-        if (incomingNames.any { keysMatch(it, baseKey) }) return DownloadState.COMPLETED
+        // 1) FORMATO: il file posseduto deve avere l'estensione del risultato
+        //    (mkv vs mkv; mkv vs mp4 NON e' lo stesso file).
+        val resExt = res.fileExtension.lowercase().removePrefix(".")
+        if (resExt.isNotBlank() && owned.ext != resExt) return false
 
-        // 2) in download: .part in Temp
-        if (tempPartNames.any { keysMatch(it, baseKey) }) return DownloadState.IN_DOWNLOAD
+        // 2) DIMENSIONE: stessa dimensione entro il 2% (i siti arrotondano:
+        //    "2.85 GB" dichiarato contro 2.852.000.000 byte reali).
+        if (res.sizeBytes > 0L && owned.sizeBytes > 0L) {
+            val ref = maxOf(res.sizeBytes, owned.sizeBytes).toDouble()
+            val delta = kotlin.math.abs(res.sizeBytes - owned.sizeBytes)
+            if (delta / ref > 0.02) return false
+        }
 
-        // 3) in download nell'engine eMule in questo momento
+        // 3) TITOLO: chiave identica, oppure ogni token del titolo del
+        //    risultato presente nella chiave del file (il titolo cercato e'
+        //    tipicamente piu' corto: "6 underground mircrew" dentro
+        //    "6underground(2019)ac351itaeng1080ph265subitaengsp33dy94mircrcew").
+        if (owned.key == resKey) return true
+        if (resKey.isBlank()) return false
+        val tokens = tokenizeTitle(res.title)
+        if (tokens.isEmpty()) return false
+        return tokens.all { owned.key.contains(it) }
+    }
+
+    /**
+     * Token di confronto del titolo: parole di >=3 caratteri alfabetiche o
+     * token numerici/tecnici rilevanti ("1080p", "h265", "ac3", "5.1"...).
+     * FIX MATCH-3FATTORI-1: i tag ("ac351itaeng") nel nome file restano
+     * attaccati: per il confronto si usa il contenimento sulla chiave.
+     */
+    private fun tokenizeTitle(title: String): List<String> {
+        return title.lowercase()
+            .replace('_', ' ')
+            .replace('.', ' ')
+            .split(' ', '\t', '-')
+            .map { it.trim() }
+            .filter { it.length >= 3 && it.isNotBlank() && it != "the" && it != "ita" }
+            .distinct()
+            .take(8)
+    }
+
+    /**
+     * FIX MATCH-3FATTORI-1 + FIX STATO-LIVE-1: stato del risultato rispetto
+     * ai download dell'utenti, con scansione FRESCA di Incoming/Temp (non una
+     * fotografia di fine ricerca) e matching titolo+formato+dimensione:
+     *  - COMPLETATO   -> file con stesso titolo/formato/dimensione in Incoming;
+     *  - IN_DOWNLOAD  -> file combaciante in Temp (download interrotto) o in
+     *                    corsa nell'engine eMule/DCC/torrent;
+     *  - NOT_DOWNLOADED -> nulla di tutto cio'.
+     *
+     * FIX CACHE-SCAN-1: la scansione disco e' in cache TTL 2 secondi: un
+     * refresh di 100 risultati fa UNA sola walk di Incoming/Temp, non 200.
+     */
+    private var scanCacheIncoming: Pair<Long, List<OwnedFile>>? = null
+    private var scanCacheTemp: Pair<Long, List<OwnedFile>>? = null
+
+    private fun ownedFilesCached(activity: MainActivity, subFolder: String): List<OwnedFile> {
+        val now = System.currentTimeMillis()
+        val cached = if (subFolder == "Incoming") scanCacheIncoming else scanCacheTemp
+        if (cached != null && now - cached.first < 2000L) {
+            return cached.second
+        }
+        val fresh = scanOwnedFiles(activity, subFolder)
+        if (subFolder == "Incoming") {
+            scanCacheIncoming = Pair(now, fresh)
+        } else {
+            scanCacheTemp = Pair(now, fresh)
+        }
+        return fresh
+    }
+
+    private fun resolveDownloadStateFresh(activity: MainActivity, res: GlobalSearchEngine.SearchResult): DownloadState {
+        val ownedIncoming = ownedFilesCached(activity, "Incoming")
+        val ownedTemp = ownedFilesCached(activity, "Temp")
+
+        // 1) gia' completato: in Incoming c'e' IL file (titolo+formato+dimensione)
+        if (ownedIncoming.any { isSameFile(it, res) }) return DownloadState.COMPLETED
+
+        // 2) in download: file combaciante in Temp (il .part del download)
+        if (ownedTemp.any { isSameFile(it, res) }) return DownloadState.IN_DOWNLOAD
+
+        // 3) in download negli engine: eMule / DCC / torrent in questo momento
         try {
             val active = Ed2kKadManager.transfers.value
-            if (active.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
+            if (active.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), normalizeFileKey(res.title)) }) {
                 return DownloadState.IN_DOWNLOAD
             }
-            if (active.any { it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
+            if (active.any { it.completed && isSameTransfer(it.fileName, it.fileSize, res) }) {
                 return DownloadState.COMPLETED
             }
         } catch (_: Exception) {}
 
-        // 4) in download DCC / completato DCC (mIRC)
         try {
             val dcc = IrcXdccEngine.dccTransfers.value
-            if (dcc.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
+            if (dcc.any { !it.completed && keysMatch(normalizeFileKey(it.fileName), normalizeFileKey(res.title)) }) {
                 return DownloadState.IN_DOWNLOAD
             }
-            if (dcc.any { it.completed && keysMatch(normalizeFileKey(it.fileName), baseKey) }) {
+            if (dcc.any { it.completed && isSameTransfer(it.fileName, it.totalBytes, res) }) {
                 return DownloadState.COMPLETED
             }
         } catch (_: Exception) {}
 
-        // 5) torrent in corso/attivo o completato nell'engine BitTorrent
         try {
             if (res.network == GlobalSearchEngine.NetworkType.TORRENT) {
                 if (activity.torrentEngine.isTorrentFullyCompleted()) {
                     // completato se il titolo combacia col torrent corrente
-                    if (titlesMatch(activity.torrentEngine.currentTorrentTitle, baseKey)) {
+                    if (titlesMatch(activity.torrentEngine.currentTorrentTitle, res)) {
                         return DownloadState.COMPLETED
                     }
                 }
                 // il torrent corrente in download col titolo combaciante
-                if (titlesMatch(activity.torrentEngine.currentTorrentTitle, baseKey)) {
+                if (!activity.torrentEngine.isTorrentFullyCompleted() &&
+                    titlesMatch(activity.torrentEngine.currentTorrentTitle, res)
+                ) {
                     return DownloadState.IN_DOWNLOAD
                 }
             }
@@ -413,24 +568,47 @@ object SearchScreenBuilder {
         return DownloadState.NOT_DOWNLOADED
     }
 
-    /** Confronto tollerante fra titolo torrent pulito e chiave risultato. */
-    private fun titlesMatch(rawTorrentTitle: String, baseKey: String): Boolean {
-        val clean = normalizeFileKey(rawTorrentTitle)
-        if (clean.isBlank()) return false
-        return keysMatch(clean, baseKey)
+    /**
+     * Transfer (engine eMule/DCC) == risultato: stesso titolo (token) e
+     * dimensione +/- 2%.
+     */
+    private fun isSameTransfer(fileName: String, fileSize: Long, res: GlobalSearchEngine.SearchResult): Boolean {
+        // titolo: chiave identica o token tutti contenuti
+        val resKey = normalizeFileKey(res.title)
+        val tKey = normalizeFileKey(fileName)
+        if (resKey.isNotBlank() && tKey.isNotBlank() && resKey != tKey) {
+            val tokens = tokenizeTitle(res.title)
+            if (tokens.isEmpty() || !tokens.all { tKey.contains(it) }) return false
+        }
+        // dimensione +/- 2%
+        if (res.sizeBytes > 0L && fileSize > 0L) {
+            val ref = maxOf(res.sizeBytes, fileSize).toDouble()
+            if (kotlin.math.abs(res.sizeBytes - fileSize) / ref > 0.02) return false
+        }
+        return true
     }
 
-    /** Apre il file completato relativo al risultato (in Incoming/, ricerca ricorsiva e chiave normalizzata). */
+    /** Confronto tollerante fra titolo torrent pulito e risultato. */
+    private fun titlesMatch(rawTorrentTitle: String, res: GlobalSearchEngine.SearchResult): Boolean {
+        val clean = normalizeFileKey(rawTorrentTitle)
+        if (clean.isBlank()) return false
+        val resKey = normalizeFileKey(res.title)
+        if (clean == resKey) return true
+        val tokens = tokenizeTitle(res.title)
+        if (tokens.isEmpty()) return false
+        return tokens.all { clean.contains(it) }
+    }
+
+    /**
+     * Apre il file completato relativo al risultato (in Incoming/, ricerca
+     * ricorsiva con matching titolo+formato+dimensione: apre proprio IL file
+     * indicato dal bottone blu, non un quasi-omonimo).
+     */
     private fun openCompletedFile(activity: MainActivity, res: GlobalSearchEngine.SearchResult) {
         try {
-            val base = File(UiComponents.getBaseMulePath(activity))
-            val incoming = File(base, "Incoming")
-            val wanted = normalizeFileKey(res.title)
-            val match = incoming.walkTopDown().firstOrNull { f ->
-                f.isFile && keysMatch(normalizeFileKey(f.name), wanted)
-            }
-            if (match != null) {
-                UiComponents.openFileDirectly(activity, activity.vlcManager, match)
+            val owned = scanOwnedFiles(activity, "Incoming").firstOrNull { isSameFile(it, res) }
+            if (owned != null) {
+                UiComponents.openFileDirectly(activity, activity.vlcManager, owned.file)
             } else {
                 Toast.makeText(activity, "File completato: aprilo dalla scheda Archivio", Toast.LENGTH_LONG).show()
                 activity.selectScreen(5)
