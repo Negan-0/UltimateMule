@@ -292,7 +292,7 @@ class TorrentStreamEngine(private val context: Context) {
 
                         _state.value = TorrentStreamState.Buffering(
                             statusText = if (isPausedByUser) "In pausa (premi RIPRENDI: i pezzi restano sul disco)"
-                            else "Scaricamento BitTorrent...",
+                            else "IN DOWNLOAD",
                             progressPercent = lastKnownProgressPercent,
                             downloadSpeedKbps = speedKbps,
                             peers = peers,
