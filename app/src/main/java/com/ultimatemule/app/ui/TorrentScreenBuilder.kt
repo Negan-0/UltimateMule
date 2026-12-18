@@ -42,7 +42,7 @@ object TorrentScreenBuilder {
                 if (input.isNotEmpty()) {
                     FilesVlcScreenBuilder.activeDownloadBoxInFiles?.visibility = View.VISIBLE
                     activity.torrentEngine.startStream(input)
-                    Toast.makeText(activity, "IN DOWNLOAD", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Download BitTorrent avviato!", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(activity, "Inserisci un link Magnet o Torrent", Toast.LENGTH_SHORT).show()
                 }
@@ -108,7 +108,7 @@ object TorrentScreenBuilder {
                 torrentProgressBar.progress = state.progressPercent
                 // FIX INDICATORI-1 (richiesta utente): accanto allo stato la
                 // VELOCITA' di download, poi l'AVANZAMENTO percentuale, infine
-                // i PEER: "Scaricamento BitTorrent... | Velocità: X KB/s |
+                // i PEER: "IN DOWNLOAD | Velocità: X KB/s |
                 // Avanzamento: Y% | Peer: N".
                 val pausedLabel = if (activity.torrentEngine.isTorrentPausedByUser()) {
                     "IN PAUSA (premi RIPRENDI: nessun pezzo si riscarica) | Avanzamento: ${state.progressPercent}%"
