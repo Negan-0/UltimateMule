@@ -22,6 +22,7 @@ import com.ultimatemule.app.player.VlcPlayerManager
 import com.ultimatemule.app.search.GlobalSearchEngine
 import com.ultimatemule.app.service.P2PEngineService
 import com.ultimatemule.app.streaming.TorrentStreamEngine
+import com.ultimatemule.app.streaming.TorrentStreamState
 import com.ultimatemule.app.ui.ArchiveScreenBuilder
 import com.ultimatemule.app.ui.OnboardingWizard
 import com.ultimatemule.app.ui.SettingsScreenBuilder
@@ -213,6 +214,11 @@ class MainActivity : Activity() {
             com.ultimatemule.app.ui.FilesVlcScreenBuilder.refreshFiles(this)
         } else if (index == 5) {
             ArchiveScreenBuilder.refreshFiles(this)
+        } else if (index == 1) {
+            // FIX STATO-LIVE-1: riaprendo la scheda Ricerca gli stati dei
+            // risultati si ricalcolano (eliminato un file? download finito?
+            // il bottone cambia da solo senza rifare la ricerca).
+            com.ultimatemule.app.ui.SearchScreenBuilder.refreshCurrentResults(this)
         }
     }
 
@@ -241,6 +247,13 @@ class MainActivity : Activity() {
         mainScope.launch {
             torrentEngine.state.collect { state ->
                 com.ultimatemule.app.ui.FilesVlcScreenBuilder.updateTorrentState(this@MainActivity, state)
+                // FIX STATO-LIVE-1: quando il torrent COMPLETA (Ready) o viene
+                // rimosso (Idle, es. ELIMINA) i bottoni della scheda Ricerca
+                // si aggiornano da soli: arancione DOWNLOAD -> blu COMPLETATO,
+                // o qualsiasi stato -> verde SCARICA dopo l'eliminazione.
+                if (state is TorrentStreamState.Ready || state is TorrentStreamState.Idle) {
+                    com.ultimatemule.app.ui.SearchScreenBuilder.refreshCurrentResults(this@MainActivity)
+                }
             }
         }
     }
